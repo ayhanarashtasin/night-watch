@@ -43,16 +43,15 @@ _load_dotenv()
 
 GROQ_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/") + "/chat/completions"
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-DEFAULT_FALLBACKS = (
-    "llama-3.3-70b-versatile,"
-    "qwen/qwen3-32b,"
-    "openai/gpt-oss-20b,"
-    "meta-llama/llama-4-maverick-17b-128e-instruct,"
-    "meta-llama/llama-4-scout-17b-16e-instruct"
-)
+# Only models this Groq key can use (checked via /models): qwen3.8-27b scored 8/8 and
+# gpt-oss-20b 7/8 on the holdout set. llama-3.3-70b / qwen3-32b / llama-4-* return
+# model_not_found for this key.
+DEFAULT_FALLBACKS = "qwen/qwen3.8-27b,openai/gpt-oss-20b"
 FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", DEFAULT_FALLBACKS).split(",") if m.strip()]
-REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")
-CHUNK = int(os.getenv("GROQ_RULES_PER_CALL", "6"))     # rules per call; chunks run in parallel
+REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "medium")   # measured: 14/14 + 8/8
+# 4 rules per call keeps prompt + max_completion_tokens under the free tier's 8K tokens/min
+# per request (6 rules would need ~8.2K and be rejected); larger rulesets run in parallel.
+CHUNK = int(os.getenv("GROQ_RULES_PER_CALL", "4"))
 MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "4000"))   # cap; actual = 1200 + 350 per rule
 
 
@@ -374,7 +373,9 @@ async def _llm_translate(texts: list, deadline: float) -> dict:
         items = [{"id": k, "text": v} for k, v in todo.items()]
         effort = REASONING_EFFORT if remaining > 3.5 else "low"
         # Cap individual call timeout when fallbacks remain so a slow model cannot eat the 8s budget.
-        call_timeout = min(remaining - 0.2, 4.2 if len(ready) > 1 else remaining - 0.2)
+        # 5.5 s (not 4.2 s): medium-reasoning calls of 4 rules take 3.8-4.6 s, and a call cut
+        # off late has already spent its tokens.
+        call_timeout = min(remaining - 0.2, 5.5 if len(ready) > 1 else remaining - 0.2)
         try:
             # Enforce a wall-clock limit because httpx timeouts apply per phase.
             out = await asyncio.wait_for(

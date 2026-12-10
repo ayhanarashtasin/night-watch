@@ -123,13 +123,20 @@ def combine(matched: list, ruleset: Ruleset) -> tuple[str, list]:
 
     OFFICIAL (organizer clarification, 10 Dec 2026; docs/DECISIONS.md D-01/D-02):
     the strictest matched decision wins (DECLINE > HOLD > APPROVE), and reason_codes
-    contains the reasons only of the matched rules whose decision is that winning
-    decision, in evaluation order. Default applies only when nothing matched.
+    contains reasons only of the matched rules whose decision is that winning
+    decision, in evaluation order (deduplicated, with NONE dropped if another reason
+    exists, or ["NONE"] when nothing to report per PS 8.2).
     """
     if not matched:
         return ruleset.default_decision, [ruleset.default_reason]
     decision = max((r.decision for r in matched), key=SEVERITY.__getitem__)
-    return decision, [r.reason for r in matched if r.decision == decision]
+    reasons: list = []
+    for r in matched:
+        if r.decision == decision and r.reason not in reasons:
+            reasons.append(r.reason)
+    if len(reasons) > 1 and "NONE" in reasons:
+        reasons.remove("NONE")
+    return decision, reasons
 
 
 def evaluate(ruleset: Ruleset, get: Callable[[str], Any]) -> tuple[str, list, list]:

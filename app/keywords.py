@@ -184,18 +184,18 @@ _TYPE_WORDS = {
     "DEVICE_CHANGE": "device changes", "PASSWORD_RESET": "password resets",
 }
 _KEY_WORDS = {ACCT: "same account", CUST: "same customer", CARD: "same card",
-              DEV: "same device", CP: "same payee account (counterparty.account_id)"}
+              DEV: "same device", CP: "same payee account"}
 _FILT_WORDS = {
-    FAIL: " that failed (success false)", SUCC: " that succeeded (success true)",
-    ("amount", "gte", 10000): " whose amount is at least 10000",
-    ("amount", "lte", 100): " whose amount is at most 100",
-    ("counterparty.first_seen", "is_missing", None): " to payees never paid before (first_seen null)",
+    FAIL: " failed", SUCC: " succeeded",
+    ("amount", "gte", 10000): " of at least 10000 Taka",
+    ("amount", "lte", 100): " of at most 100 Taka",
+    ("counterparty.first_seen", "is_missing", None): " to never-paid payees (first_seen null)",
 }
 
 
 def _types_words(types: frozenset) -> str:
     if types == frozenset(OUT_TYPES):
-        return "outgoing payments (transfers, MFS cash-outs, card payments or bill payments)"
+        return "outgoing payments"
     order = ["TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY", "LOGIN", "SIM_SWAP",
              "DEVICE_CHANGE", "PASSWORD_RESET"]
     return " or ".join(_TYPE_WORDS[t] for t in order if t in types)
@@ -204,21 +204,21 @@ def _types_words(types: frozenset) -> str:
 def describe_feature(f: Feature, window_word: Optional[str] = None) -> str:
     tw, kw, fw = _types_words(f.types), _KEY_WORDS[f.key], _FILT_WORDS.get(f.filt, "")
     w = window_word or (str(f.window) if f.window else "")
-    win = f", in the {w} minutes before this event" if w else ""
-    cur = "; current event ALSO counts" if f.inc else ""
+    win = f", {w}m" if w else ""
+    cur = "; INCLUDES current event" if f.inc else ""
     if f.agg == "count":
-        s, empty = f"count of earlier {tw}{fw}, {kw}{win}", "0"
+        s = f"count of earlier {tw}{fw}, {kw}{win}"
     elif f.agg == "sum":
-        s, empty = f"sum of amount over earlier {tw}{fw}, {kw}{win}", "0"
+        s = f"sum of amount over earlier {tw}{fw}, {kw}{win}"
     elif f.agg == "max":
-        s, empty = f"largest amount among earlier {tw}, {kw}{win}", "missing"
+        s = f"largest amount among earlier {tw}, {kw}{win}"
     elif f.agg == "distinct":
-        s, empty = f"number of different event.{f.field} values among earlier {tw}, {kw}{win}", "0"
+        s = f"distinct {f.field} among earlier {tw}, {kw}{win}"
     elif f.agg == "latest":
-        s, empty = f"event.{f.field} of the latest earlier event among {tw}, {kw}", "missing"
+        s = f"latest {f.field} among earlier {tw}, {kw}"
     else:  # since
-        s, empty = f"whole minutes since the latest earlier event among {tw}{fw}, {kw}", "missing"
-    return f"{s}{cur} ({empty} if none)"
+        s = f"whole mins since latest {tw}{fw}, {kw}"
+    return f"{s}{cur}"
 
 
 _FAMILIES = {  # keyword families written once with {N}, as in the official table
@@ -227,14 +227,38 @@ _FAMILIES = {  # keyword families written once with {N}, as in the official tabl
     "f.out_sum_{N}m": (15, 30, 60, 90),
 }
 
+_COMPACT_EVENT_FIELDS = (
+    "event.type(LOGIN|DEVICE_CHANGE|SIM_SWAP|PASSWORD_RESET|BENEFICIARY_ADD|TRANSFER|MFS_CASHOUT|CARD_TXN|BILL_PAY|SALARY_CREDIT|REMITTANCE_IN|ANALYST_VERDICT), "
+    "event.amount(Taka), event.account_id(own acct), event.customer.id, "
+    "event.customer.segment(STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL), "
+    "event.customer.age_band(18-25|26-35|36-45|46-59|60+), event.customer.account_age_days, "
+    "event.customer.last_active_days(inactive before tonight), event.customer.avg_monthly_out, "
+    "event.customer.home_geo, event.geo, event.device_id, event.rail(NPSB|BEFTN|RTGS|INTERNAL), "
+    "event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, "
+    "event.counterparty.first_seen(first-paid date or null), event.agent_id, event.card_id, "
+    "event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode(ONLINE|POS), "
+    "event.biller_category, event.source, event.source_country, event.success(login bool), "
+    "event.old_device_id, event.new_device_id, event.method(pw reset), "
+    "event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, "
+    "event.ref_seq, event.verdict(FRAUD|LEGIT)"
+)
+_COMPACT_BUILTINS = (
+    "account.balance: int spendable balance before event",
+    "txn.hour: int 0-23 Dhaka clock hour",
+    "txn.geo_is_home: bool geo==home_geo (missing if no geo)",
+    "txn.amount_pct_of_monthly_avg: int floor(amount*100/max(1,avg_monthly_out))",
+    "counterparty.is_new: bool transfer to never-paid payee (first_seen null)",
+    "counterparty.first_seen_days: int days ago (Dhaka calendar) first paid payee (transfer)",
+    "counterparty.confirmed_fraud: bool analyst confirmed payee as fraudster (transfer)",
+    "counterparty.mins_since_beneficiary_add: int full mins since customer last added payee as beneficiary (transfer)",
+)
+
 
 def keyword_table_text() -> str:
-    lines = ["Event fields (read from the current event; missing if the event lacks the field):"]
-    lines += [f"  {k}: {v}" for k, v in EVENT_FIELDS.items()]
-    lines.append("Built-in facts (money-out events):")
-    lines += [f"  {k}: {v}" for k, v in BUILTINS.items()]
-    lines.append("Features (from tonight's history; windows include both ends; the current event "
-                 "is NOT counted unless stated; no other windows exist):")
+    lines = ["EVENT FIELDS (current event):", _COMPACT_EVENT_FIELDS, "BUILT-INS (money-out):"]
+    lines += list(_COMPACT_BUILTINS)
+    lines.append("FEATURES (earlier events tonight; inclusive windows; current EXCLUDED unless stated; "
+                 "outgoing payments = transfers, MFS cash-outs, card payments or bill payments; no other windows exist):")
     family_members = {}
     for pattern, ns in _FAMILIES.items():
         for n in ns:
@@ -243,9 +267,9 @@ def keyword_table_text() -> str:
     for f in FEATURES.values():
         fam = family_members.get(f.name)
         if fam is None:
-            lines.append(f"  {f.name}: {describe_feature(f)}")
+            lines.append(f"{f.name}: {describe_feature(f)}")
         elif fam[0] not in done:
             done.add(fam[0])
-            ns = ", ".join(map(str, fam[1]))
-            lines.append(f"  {fam[0]}: {describe_feature(f, 'N')}; N is one of {ns} only")
+            ns = ",".join(map(str, fam[1]))
+            lines.append(f"{fam[0]}: {describe_feature(f, 'N')} (N={ns} only)")
     return "\n".join(lines)

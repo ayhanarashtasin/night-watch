@@ -10,7 +10,7 @@ Maximize correctness under the official grader, not fraud-detection accuracy.
 1. `Night_Watch_Problem_Statement.pdf` (PS) and `Night_Watch_Rule_Language.pdf` (RL) — authoritative.
 2. `Night_Watch_Night_0.json` — official practice night with exact expected responses.
 3. `docs/*.md` — derived aids. If a doc disagrees with the PDFs, the PDFs win; fix the doc.
-`docs/DECISIONS.md` separates official facts from provisional choices (multi-match policy D-01/D-02).
+`docs/DECISIONS.md` records official facts, organizer clarifications (10 Dec 2026: multi-match decision, winning-decision reason codes, duplicates may differ in `received_at`) and our own choices.
 
 ## Layout
 | Path | Responsibility |

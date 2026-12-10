@@ -66,11 +66,12 @@ Never use serverless hosting or more than one instance/worker.
 | `GROQ_RULES_PER_CALL` | `4` | rules per Groq call; larger rulesets are split into parallel calls |
 | `COMPILE_BUDGET_S` | `7.0` | translation time budget inside the 8 s limit |
 
-## Known provisional choices
-The official documents do not define how several matching non-stop rules combine. We use:
-most severe decision wins (DECLINE > HOLD > APPROVE); reason codes are the matched rules'
-reasons in evaluation order, de-duplicated, with `NONE` dropped when another reason exists
-(`app/rules.py::combine`, `docs/DECISIONS.md` D-01/D-02).
+## Organizer clarifications (10 Dec 2026), implemented
+- Several matched rules: the strictest decision wins (DECLINE > HOLD > APPROVE).
+- `reason_codes` holds the reasons only of matched rules whose decision is the winning
+  decision, in evaluation order (`app/rules.py::combine`).
+- A duplicate delivery has the same `session_id`, `seq` and payload, except that
+  `received_at` may differ; it replays the first answer (`app/validator.py::fingerprint`).
 
 ## Docs
 `docs/` holds the requirement analysis (feature registry, ledger rules, edge cases,

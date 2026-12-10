@@ -96,7 +96,10 @@ This is a design sketch, not executable code. Use strict comparisons for feature
 
 Test Unicode canonical equivalence (e.g. precomposed and decomposed characters) only for contains_any, not equality. Test all four group forms and multiple levels. Unknown keywords resolve missing; `not` and `is_missing` can intentionally match unknown facts. Do not fail compilation simply because keyword unknown.
 
-## 6. Match combination — provisional adapter only
+## 6. Match combination — RESOLVED by organizer clarification (10 Dec 2026)
+
+**Official:** strictest matched decision wins (DECLINE > HOLD > APPROVE); `reason_codes` contains reasons only from matched rules whose decision is the winning decision. Implemented in `app/rules.py::combine`. The text below is the earlier provisional analysis, kept for history.
+
 
 The PDFs explicitly specify order, stop, default and freeze condition, but do not explicitly define multi-match decision precedence or reason deduplication/NONE handling. The integrator should verify with official Night 0 or organizer. Proposed temporary policy, until verified: strongest matched decision DECLINE > HOLD > APPROVE; collect reason codes from all matched rules in first-seen evaluation order (deduplicate exact codes; omit NONE when any actual fraud reason exists; if none use [NONE]). Use default only if zero matches. This is **not an official fact**. Put in `app/rule_policy.py` with tests labeled provisional; change one helper if official clarification differs. Do not use default to override matches or use reason to infer severity. Preserve matched_rules regardless of chosen final decision. No freeze except processor step 6. Capacity override replaces reason_codes only, preserves matched_rules and facts.
 

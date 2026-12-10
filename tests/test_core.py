@@ -108,6 +108,33 @@ STUB[DECL_BIG] = {"when": {"fact": "event.amount", "op": "gte", "value": 4000}, 
                   "reason": "ACCOUNT_TAKEOVER", "freeze": True, "stop": True}
 
 
+DECL_ATO_GO = "If the amount is 4000 Taka or more, decline it as an account takeover and keep checking the rest."
+DECL_SES_GO = "If the amount is 4500 Taka or more, decline it as a social engineering scam and keep checking the rest."
+STUB[DECL_ATO_GO] = {"when": {"fact": "event.amount", "op": "gte", "value": 4000}, "decision": "DECLINE",
+                     "reason": "ACCOUNT_TAKEOVER", "freeze": False, "stop": False}
+STUB[DECL_SES_GO] = {"when": {"fact": "event.amount", "op": "gte", "value": 4500}, "decision": "DECLINE",
+                     "reason": "SOCIAL_ENGINEERING_SCAM", "freeze": False, "stop": False}
+
+
+def test_multi_match_strictest_decision_and_winning_reasons(client):
+    """Organizer clarification (10 Dec): strictest decision wins; reason_codes only from
+    matched rules whose decision is the winning decision."""
+    async def go():
+        sid = "S-MM"
+        rules = [rule("R-H", HOLD_ALL, 10), rule("R-A", DECL_ATO_GO, 20), rule("R-S", DECL_SES_GO, 30)]
+        await post(client, start(sid, rules))
+        s, b = await post(client, transfer(sid, 2, ts(23, 0), 5000))   # all three match
+        assert (b["decision"], b["reason_codes"], b["matched_rules"]) == \
+            ("DECLINE", ["ACCOUNT_TAKEOVER", "SOCIAL_ENGINEERING_SCAM"], ["R-H", "R-A", "R-S"])
+        assert b["actions"] == [] and b["balance_after"] == 10000
+        s, b = await post(client, transfer(sid, 3, ts(23, 1), 4200))   # HOLD + one DECLINE
+        assert (b["decision"], b["reason_codes"], b["matched_rules"]) == \
+            ("DECLINE", ["ACCOUNT_TAKEOVER"], ["R-H", "R-A"])
+        s, b = await post(client, transfer(sid, 4, ts(23, 2), 100))    # only HOLD matches
+        assert (b["decision"], b["reason_codes"]) == ("HOLD", ["MULE_ACTIVITY"])
+    run(go())
+
+
 def test_ledger_hold_capacity_freeze_verdicts(client):
     async def go():
         sid = "S-L"

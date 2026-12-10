@@ -121,21 +121,15 @@ def collect_facts(cond: dict, out: list) -> None:
 def combine(matched: list, ruleset: Ruleset) -> tuple[str, list]:
     """Decision and reason codes from matched rules.
 
-    PROVISIONAL (spec gap, docs/DECISIONS.md D-01/D-02): the most severe matched
-    decision wins (DECLINE > HOLD > APPROVE); reason codes are the matched rules'
-    reasons in evaluation order, de-duplicated, with NONE dropped when another
-    reason exists. Default applies only when nothing matched.
+    OFFICIAL (organizer clarification, 10 Dec 2026; docs/DECISIONS.md D-01/D-02):
+    the strictest matched decision wins (DECLINE > HOLD > APPROVE), and reason_codes
+    contains the reasons only of the matched rules whose decision is that winning
+    decision, in evaluation order. Default applies only when nothing matched.
     """
     if not matched:
         return ruleset.default_decision, [ruleset.default_reason]
     decision = max((r.decision for r in matched), key=SEVERITY.__getitem__)
-    reasons: list = []
-    for r in matched:
-        if r.reason not in reasons:
-            reasons.append(r.reason)
-    if len(reasons) > 1 and "NONE" in reasons:
-        reasons.remove("NONE")
-    return decision, reasons
+    return decision, [r.reason for r in matched if r.decision == decision]
 
 
 def evaluate(ruleset: Ruleset, get: Callable[[str], Any]) -> tuple[str, list, list]:

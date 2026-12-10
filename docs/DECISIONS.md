@@ -66,3 +66,13 @@ Current state: D-01–D-09 not officially resolved in this pack. A-01–A-12 are
 | B-03 | After a 422, recompile in the background and install the ruleset for later events if no newer RULES_UPDATE was processed (RL §1.8: later answers are graded against the correct rules). The 422 response itself is never changed. | `test_background_recovery_after_transient_422`, `test_recovery_never_overrides_newer_ruleset` |
 | B-04 | Duplicate fingerprint excludes `received_at` and unlisted fields (D-03). | `test_validation_errors` (later receipt time replays the cached answer) |
 | B-05 | Unknown facts are named `unknown.*` by the translator and always evaluate as missing; they are not echoed in `facts`. | RL §1.6 item 5 |
+
+## 5. Organizer clarifications — CONFIRMED (received 10 Dec 2026, during the build window)
+
+Source: message from the organizing team, relayed by the team lead.
+
+| ID | Official answer | Implementation |
+|---|---|---|
+| D-01 | "The rule engine chooses the strictest decision among the matched rules: DECLINE > HOLD > APPROVE." | `app/rules.py::combine` (unchanged; already matched) |
+| D-02 | "reason_codes contains reasons only from matched rules whose decision is the winning rule-engine decision, not from every matched rule." | `combine` now returns `[r.reason for r in matched if r.decision == winning]` in evaluation order. The clarification does not mention de-duplication or dropping `NONE`, so neither is done (literal reading). Test: `test_multi_match_strictest_decision_and_winning_reasons`. |
+| D-03 | "A duplicate has the same session_id, seq, and payload, except that received_at may differ." | `fingerprint` excludes `received_at` (already implemented; tested in `test_validation_errors`). |

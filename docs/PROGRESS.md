@@ -19,7 +19,7 @@ Times are Bangladesh time, 10 Dec 2026.
 - **Groq free-tier rate limits**: one translation uses roughly 5–7K tokens; free tiers allow only a few
   per minute per model. Mitigations: exact-text cache, per-model cooldowns, fallback model, waiting
   inside the 7 s budget. Upgrading the Groq key to the Developer tier removes most of this risk.
-- **Multi-match policy** (D-01/D-02) is provisional; the official documents do not define it.
+- **Multi-match policy** (D-01/D-02): resolved by the organizer clarification of 10 Dec 2026 and implemented; covered by `test_multi_match_strictest_decision_and_winning_reasons`.
 - **Render free instance**: kept awake by self-ping; a platform restart would lose in-memory state.
 
 ## Commands

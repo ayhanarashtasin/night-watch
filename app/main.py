@@ -31,8 +31,8 @@ async def _keepalive(url: str, every: float) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    log.info("Night Watch up; model=%s fallback=%s key_set=%s", compiler.MODEL,
-             compiler.FALLBACK_MODELS, bool(os.getenv("GROQ_API_KEY")))
+    log.info("Night Watch up; model=%s fallback=%s effort=%s keys=%d", compiler.MODEL,
+             compiler.FALLBACK_MODELS, compiler.REASONING_EFFORT, len(compiler._api_keys()))
     url = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")
     task = None
     if url and os.getenv("KEEPALIVE", "1") != "0":

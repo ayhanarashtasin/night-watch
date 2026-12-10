@@ -17,7 +17,8 @@ from typing import Any
 
 import httpx
 
-from .keywords import DECISIONS, ECHO_FACTS, KNOWN_FACTS, OPS, REASONS, keyword_table_text
+from .keywords import (AGE_BANDS, DECISIONS, ECHO_FACTS, ENTRY_MODES, EVENT_TYPES, KNOWN_FACTS,
+                       OPS, RAILS, REASONS, SEGMENTS, VERDICTS, keyword_table_text)
 from .rules import Rule, Ruleset, collect_facts
 
 log = logging.getLogger("nightwatch.compiler")
@@ -42,10 +43,35 @@ _load_dotenv()
 
 GROQ_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/") + "/chat/completions"
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "qwen/qwen3.8-27b,openai/gpt-oss-20b").split(",") if m.strip()]
-REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "medium")
-CHUNK = int(os.getenv("GROQ_RULES_PER_CALL", "4"))     # rules per call; chunks run in parallel
+DEFAULT_FALLBACKS = (
+    "llama-3.3-70b-versatile,"
+    "qwen/qwen3-32b,"
+    "openai/gpt-oss-20b,"
+    "meta-llama/llama-4-maverick-17b-128e-instruct,"
+    "meta-llama/llama-4-scout-17b-16e-instruct"
+)
+FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", DEFAULT_FALLBACKS).split(",") if m.strip()]
+REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")
+CHUNK = int(os.getenv("GROQ_RULES_PER_CALL", "6"))     # rules per call; chunks run in parallel
 MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "4000"))   # cap; actual = 1200 + 350 per rule
+
+
+def _api_keys() -> list[str]:
+    """Collect GROQ_API_KEY, comma-separated GROQ_API_KEYS, and GROQ_API_KEY_2..N."""
+    keys: list[str] = []
+    raw_list = os.getenv("GROQ_API_KEYS", "")
+    for k in raw_list.split(","):
+        k = k.strip()
+        if k and k not in keys:
+            keys.append(k)
+    primary = os.getenv("GROQ_API_KEY", "").strip()
+    if primary and primary not in keys:
+        keys.insert(0, primary)
+    for i in range(2, 10):
+        k = os.getenv(f"GROQ_API_KEY_{i}", "").strip()
+        if k and k not in keys:
+            keys.append(k)
+    return keys
 
 
 class CompilationError(Exception):
@@ -66,7 +92,7 @@ class _ModelUnavailable(Exception):
     pass
 
 
-_COOLDOWN: dict = {}    # model -> event-loop time until which it is rate-limited / unavailable
+_COOLDOWN: dict[tuple[int, str], float] = {}    # (key_idx, model) -> loop time until usable again
 
 
 SYSTEM_PROMPT = """You translate a bank risk desk's spoken fraud rules (English) into an exact JSON rule language. Reply with JSON only.
@@ -88,7 +114,7 @@ CONVENTIONS THE DESK ALWAYS FOLLOWS
 - Facts are named by meaning, never by code name. Map each to exactly one KEYWORD of the table below. Check carefully: which event types are counted ("outgoing payments" always means all four: transfers, MFS cash-outs, card payments, bill payments), the key (same account / customer / card / device / payee account), the window in minutes, any filter (failed vs successful logins, amount thresholds, never-paid payees), and whether the current event also counts ("including this one").
 - Numbers are digits exactly as said ("50000", "-5"); output JSON integers. "Taka" or "minutes" may follow a number.
 - Text in double quotes is an exact string value: keep case, spacing and Bangla exactly; drop only the quotes.
-- Plain words for published enum values map to the exact value: "sent by RTGS" -> "RTGS"; "elderly customers" -> "ELDERLY"; "aged 60 or more" -> "60+". Segments: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL. Age bands: 18-25, 26-35, 36-45, 46-59, 60+. Rails: NPSB, BEFTN, RTGS, INTERNAL. Entry modes: ONLINE, POS. Verdicts: FRAUD, LEGIT. Event types: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT.
+- Plain words for published enum values map to the exact UPPERCASE code: "event type is transfer" -> {"fact":"event.type","op":"eq","value":"TRANSFER"}; "sent by RTGS" -> "RTGS"; "elderly customers" -> "ELDERLY"; "aged 60 or more" -> "60+". Segments: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL. Age bands: 18-25, 26-35, 36-45, 46-59, 60+. Rails: NPSB, BEFTN, RTGS, INTERNAL. Entry modes: ONLINE, POS. Verdicts: FRAUD, LEGIT. Event types: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT. Never output lowercase enum values like "transfer" or "elderly".
 - Booleans are true/false and null is null. When the text names a type ("the number 1", "the string \\"7000\\""), use exactly that JSON type even if it differs from the fact's type. Never coerce types.
 - Boundaries: "X or more" / "at least X" -> gte; "X or less" / "no more than X" -> lte; "more than X" -> gt; "less than X" -> lt.
 - "is not equal to" / "is something other than" -> neq. "it is not the case that ..." -> {"not": ...} over exactly the group it covers. "is missing or null" -> is_missing.
@@ -119,10 +145,61 @@ Rule: {"id":"r4","when":{"not":{"fact":"event.merchant.category","op":"in","valu
 INPUT: {"rules": [{"id": ..., "text": ...}, ...]}
 OUTPUT: {"rules": [one compiled rule per input rule, with the same id]}"""
 
-_DROPPED: dict = {}                      # model -> optional request params the API rejected
-_CACHE: dict[str, dict] = {}            # exact rule text -> normalized compiled rule
+_DROPPED: dict[str, set[str]] = {}       # model -> optional request params the API rejected
+_CACHE: dict[str, dict] = {}             # exact rule text -> normalized compiled rule
 _INFLIGHT: dict[str, asyncio.Future] = {}
 _client: httpx.AsyncClient | None = None
+
+_EVENT_TYPE_ALIASES: dict[str, str] = {
+    **{t.lower(): t for t in EVENT_TYPES},
+    "login": "LOGIN",
+    "device change": "DEVICE_CHANGE",
+    "sim swap": "SIM_SWAP",
+    "password reset": "PASSWORD_RESET",
+    "beneficiary add": "BENEFICIARY_ADD",
+    "transfer": "TRANSFER",
+    "mfs cash-out": "MFS_CASHOUT",
+    "mfs cashout": "MFS_CASHOUT",
+    "mfs cash out": "MFS_CASHOUT",
+    "card payment": "CARD_TXN",
+    "card transaction": "CARD_TXN",
+    "bill payment": "BILL_PAY",
+    "salary credit": "SALARY_CREDIT",
+    "incoming remittance": "REMITTANCE_IN",
+    "remittance": "REMITTANCE_IN",
+    "analyst verdict": "ANALYST_VERDICT",
+}
+_SEGMENT_ALIASES: dict[str, str] = {
+    **{s.lower(): s for s in SEGMENTS},
+    "expat family": "EXPAT_FAMILY",
+}
+_RAIL_ALIASES: dict[str, str] = {r.lower(): r for r in RAILS}
+_ENTRY_MODE_ALIASES: dict[str, str] = {
+    **{e.lower(): e for e in ENTRY_MODES},
+    "point of sale": "POS",
+}
+_VERDICT_ALIASES: dict[str, str] = {v.lower(): v for v in VERDICTS}
+_AGE_BAND_ALIASES: dict[str, str] = {
+    **{a.lower(): a for a in AGE_BANDS},
+    "60 or more": "60+",
+    "60 and above": "60+",
+}
+_CLOSED_ENUM_ALIASES: dict[str, dict[str, str]] = {
+    "event.type": _EVENT_TYPE_ALIASES,
+    "event.rail": _RAIL_ALIASES,
+    "event.customer.segment": _SEGMENT_ALIASES,
+    "event.entry_mode": _ENTRY_MODE_ALIASES,
+    "event.verdict": _VERDICT_ALIASES,
+    "event.customer.age_band": _AGE_BAND_ALIASES,
+}
+
+
+def _norm_enum_val(fact: str, val: Any) -> Any:
+    """Safely canonicalize string enum values for closed published enums without coercing types."""
+    aliases = _CLOSED_ENUM_ALIASES.get(fact)
+    if aliases is None or not isinstance(val, str):
+        return val
+    return aliases.get(val.strip().lower(), val)
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -166,10 +243,14 @@ def _norm_cond(c: Any, depth: int, unknown: list) -> dict:
         value = int(value)
     if op == "is_missing":
         value = None
+    elif op in ("eq", "neq"):
+        value = _norm_enum_val(fact, value)
     elif op in ("in", "not_in", "contains_any"):
         if not isinstance(value, list):
             raise _BadOutput(f"{op} needs an array")
         value = [int(x) if isinstance(x, float) and x.is_integer() else x for x in value]
+        if op in ("in", "not_in"):
+            value = [_norm_enum_val(fact, x) for x in value]
     # gt/gte/lt/lte keep whatever type the text named ("the string \"7000\""):
     # the evaluator returns false for non-numbers, exactly as RL 1.4 requires.
     return {"fact": fact, "op": op, "value": value}
@@ -205,11 +286,8 @@ def _parse_content(content: str) -> dict:
 
 
 # ---------------------------------------------------------------- Groq call
-async def _call(model: str, items: list, timeout: float, hint: str = "",
+async def _call(key: str, model: str, items: list, timeout: float, hint: str = "",
                 effort: str = REASONING_EFFORT, seed: int = 7) -> dict:
-    key = os.getenv("GROQ_API_KEY", "")
-    if not key:
-        raise CompilationError("GROQ_API_KEY is not set", transient=False)
     user = json.dumps({"rules": items}, ensure_ascii=False)
     if hint:
         user += "\n\n" + hint
@@ -262,59 +340,71 @@ async def _call(model: str, items: list, timeout: float, hint: str = "",
 
 
 async def _llm_translate(texts: list, deadline: float) -> dict:
+    keys = _api_keys()
+    if not keys:
+        raise CompilationError("GROQ_API_KEY is not set", transient=False)
     loop = asyncio.get_running_loop()
     ids = {f"r{i + 1}": t for i, t in enumerate(texts)}
     todo = dict(ids)
     done: dict = {}
     lenient: dict = {}       # id -> rule whose only issue is an unrecognized fact name
     models = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    # Try the available keys for each model in fallback order.
+    slots = [(ki, m) for m in models for ki in range(len(keys))]
     attempt, hint, last, unknown_rounds = 0, "", "no attempt", 0
-    while todo and attempt < 5:
+    while todo and attempt < 12:
         if lenient and set(todo) <= set(lenient) and (unknown_rounds >= 2
                                                        or deadline - loop.time() < 3.5):
             break    # only unrecognized fact names left: re-ask at most once, then accept them
         now = loop.time()
         remaining = deadline - now
-        if remaining < 0.8:
+        if remaining < 0.7:
             break
-        ready = [m for m in models if _COOLDOWN.get(m, 0.0) <= now]
-        if not ready:   # every model is cooling down: wait if the budget allows
-            wake = min(_COOLDOWN.get(m, 0.0) for m in models)
-            if wake - now > remaining - 1.5:
+        ready = [s for s in slots if _COOLDOWN.get(s, 0.0) <= now]
+        if not ready:   # every (key, model) is cooling down: wait if the budget allows
+            wake = min(_COOLDOWN.get(s, 0.0) for s in slots)
+            if wake - now > remaining - 1.2:
                 last = f"all models rate-limited ({last})"
                 break
             await asyncio.sleep(wake - now)
             continue
-        model = ready[0]
+        slot = ready[0]
+        ki, model = slot
         attempt += 1
         items = [{"id": k, "text": v} for k, v in todo.items()]
-        effort = REASONING_EFFORT if remaining > 4.5 else "low"   # keep retries inside the budget
+        effort = REASONING_EFFORT if remaining > 3.5 else "low"
+        # Cap individual call timeout when fallbacks remain so a slow model cannot eat the 8s budget.
+        call_timeout = min(remaining - 0.2, 4.2 if len(ready) > 1 else remaining - 0.2)
         try:
-            # hard wall-clock limit: httpx timeouts are per phase, not per request
+            # Enforce a wall-clock limit because httpx timeouts apply per phase.
             out = await asyncio.wait_for(
-                _call(model, items, timeout=remaining - 0.2, hint=hint, effort=effort, seed=6 + attempt),
-                timeout=max(0.3, remaining - 0.2))
+                _call(keys[ki], model, items, timeout=call_timeout,
+                      hint=hint, effort=effort, seed=6 + attempt),
+                timeout=call_timeout,
+            )
         except _RateLimited as e:
             try:
-                wait = min(60.0, max(1.0, float(str(e) or 5)))
+                wait = min(15.0, max(1.0, float(str(e) or 4)))
             except ValueError:
-                wait = 5.0
-            _COOLDOWN[model] = loop.time() + wait
+                wait = 4.0
+            _COOLDOWN[slot] = loop.time() + wait
             last = f"{model}: rate limited ({wait:.0f}s)"
             log.warning("compile attempt %d: %s", attempt, last)
             continue
         except _ModelUnavailable as e:
-            _COOLDOWN[model] = loop.time() + 3600
+            for k_idx in range(len(keys)):
+                _COOLDOWN[(k_idx, model)] = loop.time() + 3600
             last = f"{model}: unavailable {e}"
             log.warning("compile attempt %d: %s", attempt, last)
             continue
         except (httpx.TimeoutException, httpx.TransportError, asyncio.TimeoutError) as e:
-            _COOLDOWN[model] = loop.time() + 2
+            _COOLDOWN[slot] = loop.time() + 5
             last = f"{model}: {type(e).__name__} {e}"
             log.warning("compile attempt %d failed: %s", attempt, last)
             continue
         except (_BadOutput, ValueError, KeyError, IndexError, TypeError) as e:
-            _COOLDOWN[model] = max(_COOLDOWN.get(model, 0.0), loop.time() + 1.0)  # rotate model
+            cooldown = 8.0 if "json_validate_failed" in str(e) else 1.0
+            _COOLDOWN[slot] = max(_COOLDOWN.get(slot, 0.0), loop.time() + cooldown)
             last = f"{model}: {e}"
             log.warning("compile attempt %d bad output: %s", attempt, last)
             continue

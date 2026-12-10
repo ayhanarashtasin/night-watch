@@ -56,7 +56,7 @@ OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contain
 
 # Event-field keywords (RL 2, "Event fields") with their plain meaning.
 EVENT_FIELDS: dict[str, str] = {
-    "event.type": "the event type",
+    "event.type": "the event type: TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT",
     "event.amount": "amount in whole Taka (money events)",
     "event.account_id": "the customer's own account (money events)",
     "event.customer.id": "the customer",

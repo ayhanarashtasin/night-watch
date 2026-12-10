@@ -101,3 +101,11 @@ Source: message from the organizing team, relayed by the team lead.
 | #4 late mutation after an 8 s timeout | NOT CHANGED: causes (#5, #7) removed instead; skipping processing would create new divergence |
 | #16, #17, #18 | NOT CHANGED: inputs the grader guarantees valid / trade-offs documented |
 | #22 multi-match | RESOLVED by organizer clarification (section 5) |
+
+## 7. Translator switched to Gemini (10 Dec 2026, 21:27)
+
+Measured on the 22-rule check (14 main + 8 holdout) with the production prompt:
+`gemini-2.5-flash` 14/14 + 8/8 at 1.0–2.6 s per call; `gemini-3.8-flash` 14/14 + 8/8 but 2.9–7.8 s
+(too slow for the 8 s limit); `gpt-oss-120b` 14/14 + 8/8 at 1.9–4.6 s but Groq free tier allows about
+one call per minute per model. Production: primary `gemini-2.5-flash` (paid key, no practical rate
+limit), fallbacks `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` (set as Render env vars).

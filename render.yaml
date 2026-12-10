@@ -8,9 +8,13 @@ services:
     envVars:
       - key: GROQ_API_KEY
         sync: false        # set the secret in the Render dashboard
+      - key: GEMINI_API_KEY
+        sync: false        # set the secret in the Render dashboard
+      - key: GEMINI_REASONING_EFFORT
+        value: low
       - key: GROQ_MODEL
-        value: openai/gpt-oss-120b
+        value: gemini-2.5-flash
       - key: GROQ_FALLBACK_MODELS
-        value: qwen/qwen3.8-27b,openai/gpt-oss-20b
+        value: openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b
       - key: GROQ_REASONING_EFFORT
         value: low

@@ -3,8 +3,9 @@
 RUET CSE Fest 2K27. A deterministic HTTPS service exposing `GET /health` and `POST /decide`.
 It keeps each simulated banking night's state (balances, holds, freezes, history), puts
 events back in `seq` order, answers duplicates exactly, and applies the risk desk's
-**spoken English rules**, which are translated once per ruleset by an LLM on Groq
-(`openai/gpt-oss-120b`) into an exact rule AST and then evaluated deterministically.
+**spoken English rules**, which are translated once per ruleset by an LLM (Google
+`gemini-2.5-flash`, with Groq `openai/gpt-oss-120b` / `gpt-oss-20b` / `qwen3.8-27b` as
+fallbacks) into an exact rule AST and then evaluated deterministically.
 
 ## How a request flows
 1. **Validate** (`app/validator.py`): strict JSON types, exact 400 codes
@@ -53,14 +54,16 @@ Never use serverless hosting or more than one instance/worker.
 | Night 0 replay against the live URL with real Groq translation | 7/7 deliveries exactly correct |
 | Translation accuracy, `openai/gpt-oss-120b` | 14/14 check set, 8/8 holdout set the prompt never saw |
 | Translation latency (≤4 rules per call, medium reasoning) | 1.9–4.2 s, inside the 7 s budget |
+| Translation accuracy, `gemini-2.5-flash` (production primary) | 14/14 check set, 8/8 holdout, 1.0–2.6 s per call |
 | Live rush, 30 concurrent requests | ordered, no overdraft, max 376 ms |
 | Live gap timeout / stale late copy / duplicate | given up after 1.57 s, 409 STALE_SEQ, identical replay |
 
 ## Configuration
 | Variable | Default | Purpose |
 |---|---|---|
-| `GROQ_API_KEY` | — | required for rule translation |
-| `GROQ_MODEL` | `openai/gpt-oss-120b` | primary translator |
+| `GEMINI_API_KEY` | — | key for `gemini-*` models (OpenAI-compatible endpoint) |
+| `GROQ_API_KEY` | — | key for Groq models |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` (production: `gemini-2.5-flash`) | primary translator (any provider) |
 | `GROQ_FALLBACK_MODELS` | `qwen/qwen3.8-27b,openai/gpt-oss-20b` | tried in order when the primary is rate-limited or down (holdout accuracy 8/8 and 7/8) |
 | `GROQ_REASONING_EFFORT` | `medium` | reasoning effort for gpt-oss models (retries drop to `low` when time is short) |
 | `GROQ_RULES_PER_CALL` | `4` | rules per Groq call; larger rulesets are split into parallel calls |

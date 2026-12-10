@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app import compiler  # noqa: E402
+compiler._llm_translate_real = compiler._llm_translate  # unstubbed original for routing tests
 
 NIGHT0 = ROOT / "Night_Watch_Night_0.json"
 

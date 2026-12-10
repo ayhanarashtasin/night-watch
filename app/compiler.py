@@ -42,6 +42,18 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 GROQ_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/") + "/chat/completions"
+# Google Gemini through its OpenAI-compatible endpoint: models named "gemini-*" use it.
+GEMINI_URL = (os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+              .rstrip("/") + "/chat/completions")
+GEMINI_REASONING_EFFORT = os.getenv("GEMINI_REASONING_EFFORT", "low")
+
+
+def _is_gemini(model: str) -> bool:
+    return model.startswith("gemini")
+
+
+def _gemini_key() -> str:
+    return (os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")).strip()
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 # Only models this Groq key can use (checked via /models): qwen3.8-27b scored 8/8 and
 # gpt-oss-20b 7/8 on the holdout set. llama-3.3-70b / qwen3-32b / llama-4-* return
@@ -299,14 +311,26 @@ async def _call(key: str, model: str, items: list, timeout: float, hint: str = "
         "response_format": {"type": "json_object"},
         "max_completion_tokens": min(MAX_TOKENS, 1200 + 350 * len(items)),
     }
-    if "gpt-oss" in model and effort:
+    gem = _is_gemini(model)
+    if gem:
+        # Paid Gemini: no per-minute token squeeze; thinking tokens count as output, so allow room.
+        body.pop("seed", None)
+        body.pop("max_completion_tokens", None)
+        body["max_tokens"] = 8192
+        if GEMINI_REASONING_EFFORT:
+            body["reasoning_effort"] = GEMINI_REASONING_EFFORT
+        key = _gemini_key()
+    elif "gpt-oss" in model and effort:
         body["reasoning_effort"] = effort
     if "qwen" in model:
         body["reasoning_format"] = "hidden"   # keep <think> text out of the JSON answer
     for p in _DROPPED.get(model, ()):
         body.pop(p, None)
-    resp = await _get_client().post(GROQ_URL, json=body, timeout=timeout,
+    resp = await _get_client().post(GEMINI_URL if gem else GROQ_URL, json=body, timeout=timeout,
                                     headers={"Authorization": f"Bearer {key}"})
+    if gem and (resp.status_code in (401, 403) or
+                (resp.status_code == 400 and "api key" in resp.text.lower())):
+        raise _ModelUnavailable(f"Gemini key rejected ({resp.status_code})")  # skip, keep Groq
     if resp.status_code in (429, 413):   # 413: request too large for this tier's per-minute budget
         raise _RateLimited(resp.headers.get("retry-after", "") or "5")
     if resp.status_code >= 500:
@@ -340,16 +364,25 @@ async def _call(key: str, model: str, items: list, timeout: float, hint: str = "
 
 async def _llm_translate(texts: list, deadline: float) -> dict:
     keys = _api_keys()
-    if not keys:
-        raise CompilationError("GROQ_API_KEY is not set", transient=False)
+    gkey = _gemini_key()
+    if not keys and not gkey:
+        raise CompilationError("neither GROQ_API_KEY nor GEMINI_API_KEY is set", transient=False)
     loop = asyncio.get_running_loop()
     ids = {f"r{i + 1}": t for i, t in enumerate(texts)}
     todo = dict(ids)
     done: dict = {}
     lenient: dict = {}       # id -> rule whose only issue is an unrecognized fact name
     models = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
-    # Try the available keys for each model in fallback order.
-    slots = [(ki, m) for m in models for ki in range(len(keys))]
+    # Try the available keys for each model in fallback order (Gemini models use slot key -1).
+    slots = []
+    for m in models:
+        if _is_gemini(m):
+            if gkey:
+                slots.append((-1, m))
+        else:
+            slots += [(ki, m) for ki in range(len(keys))]
+    if not slots:
+        raise CompilationError("no model has a usable API key", transient=False)
     attempt, hint, last, unknown_rounds = 0, "", "no attempt", 0
     while todo and attempt < 12:
         if lenient and set(todo) <= set(lenient) and (unknown_rounds >= 2
@@ -379,7 +412,7 @@ async def _llm_translate(texts: list, deadline: float) -> dict:
         try:
             # Enforce a wall-clock limit because httpx timeouts apply per phase.
             out = await asyncio.wait_for(
-                _call(keys[ki], model, items, timeout=call_timeout,
+                _call(keys[ki] if ki >= 0 else "", model, items, timeout=call_timeout,
                       hint=hint, effort=effort, seed=6 + attempt),
                 timeout=call_timeout,
             )
@@ -393,8 +426,8 @@ async def _llm_translate(texts: list, deadline: float) -> dict:
             log.warning("compile attempt %d: %s", attempt, last)
             continue
         except _ModelUnavailable as e:
-            for k_idx in range(len(keys)):
-                _COOLDOWN[(k_idx, model)] = loop.time() + 3600
+            for s in [s for s in slots if s[1] == model]:
+                _COOLDOWN[s] = loop.time() + 3600
             last = f"{model}: unavailable {e}"
             log.warning("compile attempt %d: %s", attempt, last)
             continue

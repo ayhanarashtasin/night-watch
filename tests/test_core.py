@@ -335,3 +335,46 @@ def test_audit_typed_mismatch_on_numeric_operator_is_kept_and_false():
     c = _norm_cond({"fact": "event.amount", "op": "gt", "value": "7000"}, 0, [])
     assert c["value"] == "7000"                  # not coerced to 7000
     assert leaf(15000, c["op"], c["value"]) is False
+
+
+def test_gemini_models_route_to_gemini_endpoint_and_bad_key_falls_back(monkeypatch):
+    """Provider routing: gemini-* -> Gemini OpenAI-compatible URL + GEMINI key; a rejected
+    Gemini key marks that model unavailable so Groq models are still tried."""
+    import json as _json
+    from app import compiler
+    calls = []
+    ok_reply = {"choices": [{"finish_reason": "stop", "message": {"content": _json.dumps(
+        {"rules": [{"id": "r1", "when": {"fact": "event.amount", "op": "gte", "value": 1},
+                    "decision": "HOLD", "reason": "NONE", "freeze": False, "stop": False}]})}}]}
+
+    class Resp:
+        def __init__(self, status, data, text=""):
+            self.status_code, self._data, self.text, self.headers = status, data, text, {}
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        async def post(self, url, json=None, timeout=None, headers=None):
+            calls.append((url, json["model"], headers["Authorization"]))
+            if "generativelanguage" in url:
+                return Resp(400, {}, "API key not valid. Please pass a valid API key.")
+            return Resp(200, ok_reply)
+
+    monkeypatch.setattr(compiler, "_get_client", lambda: FakeClient())
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-test")
+    monkeypatch.setattr(compiler, "MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(compiler, "FALLBACK_MODELS", ["openai/gpt-oss-120b"])
+    compiler._COOLDOWN.clear()
+    out = run(compiler._llm_translate.__wrapped__("t", 0) if hasattr(compiler._llm_translate, "__wrapped__")
+              else _translate_once(compiler))
+    assert calls[0][0].startswith("https://generativelanguage.googleapis.com/") and calls[0][2] == "Bearer gem-test"
+    assert calls[1][0].startswith("https://api.groq.com/") and calls[1][2] == "Bearer groq-test"
+    assert out["RULE TEXT"]["decision"] == "HOLD"
+    compiler._COOLDOWN.clear()
+
+
+async def _translate_once(compiler):
+    loop = asyncio.get_running_loop()
+    return await compiler.__dict__["_llm_translate_real"](["RULE TEXT"], loop.time() + 5)

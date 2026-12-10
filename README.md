@@ -20,6 +20,9 @@ events back in `seq` order, answers duplicates exactly, and applies the risk des
    cached by exact text. Unknown concepts become `unknown.*` facts (always missing). If any
    enabled rule cannot be translated within the 8 s budget the answer is
    `422 COMPILATION_FAILED` (previous ruleset kept; default-only after a failed start).
+   Because later events are still graded against the correct rules (RL §1.8), a failed
+   translation (e.g. a rate limit) is retried in the background (after 4 s, 20 s, 40 s) and,
+   if it succeeds, installed for the following events, unless a newer RULES_UPDATE arrived.
 4. **Decide** (money events, PS §10.2): money-in → frozen → insufficient funds → rules →
    hold capacity (per Dhaka clock hour) → freeze → apply & store.
 5. **Facts** (`app/features.py`): all 36 event fields, 8 built-ins and 49 history features,

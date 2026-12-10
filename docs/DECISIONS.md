@@ -56,3 +56,13 @@ Reviewed by:
 ```
 
 Current state: D-01–D-09 not officially resolved in this pack. A-01–A-12 are recommendations for integrator approval. No official evaluation results or claims of full compliance. Update this log before final submission with actual evidence and any residual risk.
+
+## 4. Implementation decisions taken during the build (10 Dec 2026)
+
+| ID | Decision | Evidence / reason |
+|---|---|---|
+| B-01 | Rule translation by Groq `openai/gpt-oss-120b` (medium reasoning) at SESSION_START / RULES_UPDATE only; ≤4 rules per call, parallel calls; output validated against the keyword table; cache by exact text. PS §2 explicitly allows "an AI API". | 14/14 check set, 8/8 holdout, 1.9–4.2 s per call |
+| B-02 | Fallbacks on rate limit / outage: `qwen/qwen3.8-27b`, then `openai/gpt-oss-20b`, with per-model cooldowns. | holdout 8/8 and 7/8; Groq free tier = 8K tokens/min per model |
+| B-03 | After a 422, recompile in the background and install the ruleset for later events if no newer RULES_UPDATE was processed (RL §1.8: later answers are graded against the correct rules). The 422 response itself is never changed. | `test_background_recovery_after_transient_422`, `test_recovery_never_overrides_newer_ruleset` |
+| B-04 | Duplicate fingerprint excludes `received_at` and unlisted fields (D-03). | `test_validation_errors` (later receipt time replays the cached answer) |
+| B-05 | Unknown facts are named `unknown.*` by the translator and always evaluate as missing; they are not echoed in `facts`. | RL §1.6 item 5 |

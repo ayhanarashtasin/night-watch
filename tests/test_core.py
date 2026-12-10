@@ -198,6 +198,56 @@ def test_gap_timeout_and_stale(client):
     run(go())
 
 
+def test_background_recovery_after_transient_422(client, monkeypatch):
+    from app import compiler, engine
+    calls = {"n": 0}
+
+    async def flaky(texts, deadline):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise compiler.CompilationError("rate limited (simulated)")
+        return {t: STUB[t] for t in texts}
+
+    monkeypatch.setattr(compiler, "_llm_translate", flaky)
+    monkeypatch.setattr(engine, "RECOVER_DELAYS", (0.05, 0.05))
+
+    async def go():
+        sid = "S-REC"
+        s, b = await post(client, start(sid, [rule("R-D", DECL_BIG, 10)]))
+        assert (s, b) == (422, {"error": "COMPILATION_FAILED"})
+        await asyncio.sleep(0.3)                          # background recompile succeeds
+        s, b = await post(client, transfer(sid, 2, ts(23, 0), 5000))
+        assert (b["decision"], b["matched_rules"]) == ("DECLINE", ["R-D"])
+        assert (await post(client, start(sid, [rule("R-D", DECL_BIG, 10)])))[0] == 422  # replay unchanged
+    run(go())
+
+
+def test_recovery_never_overrides_newer_ruleset(client, monkeypatch):
+    from app import compiler, engine
+    calls = {"n": 0}
+
+    async def flaky(texts, deadline):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise compiler.CompilationError("rate limited (simulated)")
+        return {t: STUB[t] for t in texts}
+
+    monkeypatch.setattr(compiler, "_llm_translate", flaky)
+    monkeypatch.setattr(engine, "RECOVER_DELAYS", (0.2,))
+
+    async def go():
+        sid = "S-REC2"
+        assert (await post(client, start(sid, [rule("R-D", DECL_BIG, 10)])))[0] == 422
+        upd = {"session_id": sid, "seq": 2, "type": "RULES_UPDATE", "ts": ts(23, 1),
+               "received_at": ts(23, 1), "rules": {"version": "2", "default": {"decision": "APPROVE", "reason": "NONE"},
+                                                   "rules": [rule("R-H", HOLD_ALL, 10)]}}
+        assert (await post(client, upd))[0] == 200            # newer ruleset compiled fine
+        await asyncio.sleep(0.4)                              # stale recovery must be discarded
+        s, b = await post(client, transfer(sid, 3, ts(23, 2), 5000))
+        assert b["matched_rules"] == ["R-H"]
+    run(go())
+
+
 def test_failed_compile_gives_422_and_default(client):
     async def go():
         sid = "S-C"

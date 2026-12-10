@@ -25,6 +25,11 @@ log = logging.getLogger("nightwatch.engine")
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 COMPILE_BUDGET_S = float(os.getenv("COMPILE_BUDGET_S", "7.0"))
+# After a 422 the grader still grades later events against the CORRECT rules (RL 1.8), so a
+# failed translation (e.g. rate limit) is retried in the background; a success is installed
+# for later events unless a newer RULES_UPDATE has been processed meanwhile.
+RECOVER_DELAYS = tuple(float(x) for x in os.getenv("RECOVER_DELAYS_S", "4,20,40").split(",") if x)
+RECOVER_BUDGET_S = float(os.getenv("RECOVER_BUDGET_S", "15"))
 
 
 @dataclass
@@ -72,6 +77,8 @@ class Session:
         self.drain_task: Optional[asyncio.Task] = None
         self.wake = asyncio.Event()
         self.gap_since: Optional[float] = None
+        self.rules_gen = 0               # bumps on every SESSION_START / RULES_UPDATE compile
+        self.bg_tasks: set = set()
 
     # ------------------------------------------------------------ sequencing
     def lookup(self, seq: int):
@@ -153,12 +160,34 @@ class Session:
         return status, body
 
     async def _compile(self, raw: dict, arrival: float):
+        self.rules_gen += 1
+        gen = self.rules_gen
         try:
             self.ruleset = await compiler.compile_ruleset(raw, arrival + COMPILE_BUDGET_S)
             return 200, ACK
         except Exception as e:  # keep previous ruleset (or default-only after a start)
             log.warning("%s: COMPILATION_FAILED: %s", self.sid, e)
+            if RECOVER_DELAYS:
+                task = asyncio.get_running_loop().create_task(self._recover(raw, gen))
+                self.bg_tasks.add(task)
+                task.add_done_callback(self.bg_tasks.discard)
             return 422, {"error": "COMPILATION_FAILED"}
+
+    async def _recover(self, raw: dict, gen: int) -> None:
+        loop = asyncio.get_running_loop()
+        for delay in RECOVER_DELAYS:
+            await asyncio.sleep(delay)
+            if self.rules_gen != gen:
+                return  # a newer ruleset arrived; never install an older one
+            try:
+                rs = await compiler.compile_ruleset(raw, loop.time() + RECOVER_BUDGET_S)
+            except Exception as e:
+                log.warning("%s: background recompile failed: %s", self.sid, e)
+                continue
+            if self.rules_gen == gen:
+                self.ruleset = rs  # applies to every event processed from now on
+                log.info("%s: ruleset %s recovered in background", self.sid, raw.get("version"))
+            return
 
     def _money_in(self, ev: dict) -> dict:
         acct, amt = ev["account_id"], ev["amount"]

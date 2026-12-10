@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: docker
+    plan: free             # app pings its own /health every 5 min (RENDER_EXTERNAL_URL) to stay awake
+    numInstances: 1        # never scale out: state is in memory of a single process
+    healthCheckPath: /health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false        # set the secret in the Render dashboard
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_FALLBACK_MODELS
+        value: openai/gpt-oss-20b

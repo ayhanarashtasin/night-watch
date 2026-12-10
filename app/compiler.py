@@ -1,0 +1,346 @@
+"""English rule text -> rule-language AST, using Groq (OpenAI-compatible API).
+
+Runs only on SESSION_START / RULES_UPDATE (never per money event). Rule texts are
+batched into one call per ruleset, results are validated against the keyword
+table and cached by exact text. Any enabled rule that cannot be translated within
+the time budget makes the whole ruleset fail (HTTP 422, RL 1.8).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .keywords import DECISIONS, ECHO_FACTS, KNOWN_FACTS, OPS, REASONS, keyword_table_text
+from .rules import Rule, Ruleset, collect_facts
+
+log = logging.getLogger("nightwatch.compiler")
+
+
+def _load_dotenv() -> None:
+    env = Path(__file__).resolve().parent.parent / ".env"
+    if not env.is_file():
+        return
+    for line in env.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
+GROQ_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/") + "/chat/completions"
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-20b").split(",") if m.strip()]
+REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")
+MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "8192"))
+
+
+class CompilationError(Exception):
+    pass
+
+
+class _RateLimited(Exception):
+    pass
+
+
+class _BadOutput(Exception):
+    pass
+
+
+SYSTEM_PROMPT = """You translate a bank risk desk's spoken fraud rules (English) into an exact JSON rule language. Reply with JSON only.
+
+RULE LANGUAGE
+Compiled rule: {"id": string, "when": CONDITION, "decision": "APPROVE"|"HOLD"|"DECLINE", "reason": REASON, "freeze": boolean, "stop": boolean}
+CONDITION is exactly one of:
+  {"fact": KEYWORD, "op": OP, "value": VALUE}
+  {"all": [CONDITION, ...]}   true when every child is true (empty list = true)
+  {"any": [CONDITION, ...]}   true when at least one child is true (empty list = false)
+  {"not": CONDITION}
+OP: eq, neq (value of the same JSON type as the fact), gt, gte, lt, lte (integer value), in, not_in (array value), contains_any (array of strings, case-insensitive substring), is_missing (value null).
+decision words: "approve it" -> APPROVE; "hold it" / "hold it for the analysts" -> HOLD; "decline it" -> DECLINE.
+REASON words: "as an account takeover" -> ACCOUNT_TAKEOVER; "as mule activity" -> MULE_ACTIVITY; "as a social engineering scam" -> SOCIAL_ENGINEERING_SCAM; "as card testing" -> CARD_TESTING; "as a dormant reactivation" -> DORMANT_REACTIVATION; "with no fraud reason" -> NONE.
+freeze: true only when the text says "freeze the account" (only on DECLINE), otherwise false.
+stop: true for "don't check any further rules"; false for "keep checking the rest".
+
+CONVENTIONS THE DESK ALWAYS FOLLOWS
+- Facts are named by meaning, never by code name. Map each to exactly one KEYWORD of the table below. Check carefully: which event types are counted ("outgoing payments" always means all four: transfers, MFS cash-outs, card payments, bill payments), the key (same account / customer / card / device / payee account), the window in minutes, any filter (failed vs successful logins, amount thresholds, never-paid payees), and whether the current event also counts ("including this one").
+- Numbers are digits exactly as said ("50000", "-5"); output JSON integers. "Taka" or "minutes" may follow a number.
+- Text in double quotes is an exact string value: keep case, spacing and Bangla exactly; drop only the quotes.
+- Plain words for published enum values map to the exact value: "sent by RTGS" -> "RTGS"; "elderly customers" -> "ELDERLY"; "aged 60 or more" -> "60+". Segments: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL. Age bands: 18-25, 26-35, 36-45, 46-59, 60+. Rails: NPSB, BEFTN, RTGS, INTERNAL. Entry modes: ONLINE, POS. Verdicts: FRAUD, LEGIT. Event types: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT.
+- Booleans are true/false and null is null. When the text names a type ("the number 1", "the string \\"7000\\""), use exactly that JSON type even if it differs from the fact's type. Never coerce types.
+- Boundaries: "X or more" / "at least X" -> gte; "X or less" / "no more than X" -> lte; "more than X" -> gt; "less than X" -> lt.
+- "is not equal to" / "is something other than" -> neq. "it is not the case that ..." -> {"not": ...} over exactly the group it covers. "is missing or null" -> is_missing.
+- "is one of" -> in; "is none of" -> not_in (always an array, even with one element); "contains any of these, ignoring case" -> contains_any. An empty list or group is said explicitly ("one of an empty list of values", "all of an empty list of conditions"): keep it empty.
+- Grouping: "both ... and ...", "all of these", "three things: ..." -> all; "either ... or ...", "any one of these" -> any. Nest exactly as spoken.
+- Every part of the condition is said and nothing else. Do not add conditions. "a transfer to a payee they have never paid before" is only {"fact":"counterparty.is_new","op":"eq","value":true}.
+- If the text mentions something the table does not define (for example a risk score, or a count over a window the table does not list), use the fact "unknown.<short_snake_case_name>". Never substitute the nearest keyword or window.
+
+KEYWORD TABLE
+""" + keyword_table_text() + """
+
+EXAMPLES
+Text: "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."
+Rule: {"id":"r1","when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true,"stop":true}
+Text: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
+Rule: {"id":"r2","when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false,"stop":false}
+
+INPUT: {"rules": [{"id": ..., "text": ...}, ...]}
+OUTPUT: {"rules": [one compiled rule per input rule, with the same id]}"""
+
+_DROPPED: set = set()                    # optional request params the API rejected
+_CACHE: dict[str, dict] = {}            # exact rule text -> normalized compiled rule
+_INFLIGHT: dict[str, asyncio.Future] = {}
+_client: httpx.AsyncClient | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=10.0,
+                                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10))
+    return _client
+
+
+async def aclose() -> None:
+    global _client
+    if _client is not None:
+        await _client.aclose()
+        _client = None
+
+
+# ---------------------------------------------------------------- normalization
+def _norm_cond(c: Any, depth: int, unknown: list) -> dict:
+    if depth > 12 or not isinstance(c, dict):
+        raise _BadOutput("condition is not an object")
+    for k in ("all", "any"):
+        if k in c:
+            if not isinstance(c[k], list):
+                raise _BadOutput(f"{k} is not a list")
+            return {k: [_norm_cond(x, depth + 1, unknown) for x in c[k]]}
+    if "not" in c:
+        return {"not": _norm_cond(c["not"], depth + 1, unknown)}
+    fact, op = c.get("fact"), c.get("op")
+    if not isinstance(fact, str) or not isinstance(op, str) or op.strip().lower() not in OPS:
+        raise _BadOutput(f"bad leaf {c!r}")
+    fact, op = fact.strip(), op.strip().lower()
+    if fact not in KNOWN_FACTS and not fact.startswith("unknown."):
+        unknown.append(fact)
+    value = c.get("value")
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if op == "is_missing":
+        value = None
+    elif op in ("gt", "gte", "lt", "lte"):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise _BadOutput(f"numeric operator with non-integer value {value!r}")
+    elif op in ("in", "not_in", "contains_any"):
+        if not isinstance(value, list):
+            raise _BadOutput(f"{op} needs an array")
+        value = [int(x) if isinstance(x, float) and x.is_integer() else x for x in value]
+    return {"fact": fact, "op": op, "value": value}
+
+
+def _norm_rule(o: Any, unknown: list) -> dict:
+    if not isinstance(o, dict):
+        raise _BadOutput("rule is not an object")
+    then = o.get("then") if isinstance(o.get("then"), dict) else o
+    dec = str(then.get("decision", "")).strip().upper()
+    reason = str(then.get("reason", "")).strip().upper()
+    if dec not in DECISIONS or reason not in REASONS:
+        raise _BadOutput(f"bad outcome {dec!r}/{reason!r}")
+    stop = o.get("stop", then.get("stop"))
+    if not isinstance(stop, bool):
+        raise _BadOutput("stop is not boolean")
+    freeze = then.get("freeze") is True and dec == "DECLINE"
+    return {"when": _norm_cond(o.get("when"), 0, unknown), "decision": dec, "reason": reason,
+            "freeze": freeze, "stop": stop}
+
+
+def _parse_content(content: str) -> dict:
+    s = (content or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", s)
+    i, j = s.find("{"), s.rfind("}")
+    if i < 0 or j < i:
+        raise _BadOutput("no JSON object in reply")
+    obj = json.loads(s[i:j + 1])
+    if not isinstance(obj, dict) or not isinstance(obj.get("rules"), list):
+        raise _BadOutput("reply has no rules list")
+    return obj
+
+
+# ---------------------------------------------------------------- Groq call
+async def _call(model: str, items: list, timeout: float, hint: str = "") -> dict:
+    key = os.getenv("GROQ_API_KEY", "")
+    if not key:
+        raise CompilationError("GROQ_API_KEY is not set")
+    user = json.dumps({"rules": items}, ensure_ascii=False)
+    if hint:
+        user += "\n\n" + hint
+    body: dict = {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                     {"role": "user", "content": user}],
+        "temperature": 0,
+        "seed": 7,
+        "response_format": {"type": "json_object"},
+        "max_completion_tokens": MAX_TOKENS,
+    }
+    if "gpt-oss" in model and REASONING_EFFORT:
+        body["reasoning_effort"] = REASONING_EFFORT
+    for p in _DROPPED:
+        body.pop(p, None)
+    resp = await _get_client().post(GROQ_URL, json=body, timeout=timeout,
+                                    headers={"Authorization": f"Bearer {key}"})
+    if resp.status_code == 429:
+        raise _RateLimited(resp.headers.get("retry-after", ""))
+    if resp.status_code >= 500:
+        raise _RateLimited(f"server {resp.status_code}")
+    if resp.status_code != 200:
+        text = resp.text[:500]
+        if resp.status_code == 400 and "json_validate_failed" not in text:
+            # Self-heal if the API rejects an optional parameter for this model.
+            for p in ("reasoning_effort", "seed", "response_format", "max_completion_tokens"):
+                if p in text and p not in _DROPPED:
+                    _DROPPED.add(p)
+                    log.warning("Groq rejected parameter %s; dropping it from now on", p)
+        raise _BadOutput(f"HTTP {resp.status_code}: {text[:300]}")
+    return _parse_content(resp.json()["choices"][0]["message"].get("content") or "")
+
+
+async def _llm_translate(texts: list, deadline: float) -> dict:
+    loop = asyncio.get_running_loop()
+    ids = {f"r{i + 1}": t for i, t in enumerate(texts)}
+    todo = dict(ids)
+    done: dict = {}
+    lenient: dict = {}       # id -> rule whose only issue is an unrecognized fact name
+    models = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    model_i, attempt, hint, last = 0, 0, "", "no attempt"
+    while todo and attempt < 4:
+        remaining = deadline - loop.time()
+        if remaining < 0.8:
+            break
+        attempt += 1
+        model = models[model_i]
+        items = [{"id": k, "text": v} for k, v in todo.items()]
+        try:
+            out = await _call(model, items, timeout=remaining - 0.2, hint=hint)
+        except (_RateLimited, httpx.TimeoutException, httpx.TransportError) as e:
+            last = f"{model}: {type(e).__name__} {e}"
+            log.warning("compile attempt %d failed: %s", attempt, last)
+            if model_i + 1 < len(models):
+                model_i += 1
+            continue
+        except (_BadOutput, ValueError, KeyError) as e:
+            last = f"{model}: {e}"
+            log.warning("compile attempt %d bad output: %s", attempt, last)
+            continue
+        problems = []
+        for o in out["rules"]:
+            rid = o.get("id") if isinstance(o, dict) else None
+            if rid not in todo:
+                continue
+            unknown: list = []
+            try:
+                rule = _norm_rule(o, unknown)
+            except _BadOutput as e:
+                problems.append(f"{rid}: {e}")
+                continue
+            if unknown:
+                lenient[rid] = rule
+                problems.append(f"{rid}: facts {unknown} are not keywords of the table; use a table "
+                                "keyword that fits exactly, or unknown.<name> if nothing fits")
+                continue
+            done[rid] = rule
+            todo.pop(rid)
+        if todo:
+            hint = "Fix these problems from your previous answer: " + "; ".join(problems) if problems else ""
+            last = "; ".join(problems) or "rules missing from reply"
+    for rid in list(todo):          # accept unrecognized names as unknown (missing) facts
+        if rid in lenient:
+            done[rid] = lenient[rid]
+            todo.pop(rid)
+    if todo:
+        raise CompilationError(f"could not translate {sorted(todo)}: {last}")
+    return {ids[rid]: rule for rid, rule in done.items()}
+
+
+async def _translate(texts: list, deadline: float) -> None:
+    loop = asyncio.get_running_loop()
+    mine = [t for t in texts if t not in _INFLIGHT]
+    waits = [_INFLIGHT[t] for t in texts if t in _INFLIGHT]
+    futs = {}
+    for t in mine:
+        fut = loop.create_future()
+        fut.add_done_callback(lambda f: f.cancelled() or f.exception())
+        futs[t] = _INFLIGHT[t] = fut
+    try:
+        if mine:
+            results = await _llm_translate(mine, deadline)
+            for t in mine:
+                _CACHE[t] = results[t]
+                futs[t].set_result(results[t])
+    except BaseException as e:
+        for f in futs.values():
+            if not f.done():
+                f.set_exception(e if isinstance(e, Exception) else CompilationError("cancelled"))
+        raise
+    finally:
+        for t in mine:
+            _INFLIGHT.pop(t, None)
+    for w in waits:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise CompilationError("deadline while waiting for shared compilation")
+        try:
+            await asyncio.wait_for(asyncio.shield(w), remaining)
+        except asyncio.TimeoutError as e:
+            raise CompilationError("deadline while waiting for shared compilation") from e
+
+
+def build_ruleset(raw: dict, compiled: dict) -> Ruleset:
+    rules = []
+    for r in raw["rules"]:
+        if r.get("enabled") is not True:
+            continue
+        c = compiled[r["text"]]
+        rules.append(Rule(r["id"], r["priority"], c["when"], c["decision"], c["reason"],
+                          c["freeze"], c["stop"]))
+    rules.sort(key=lambda x: (x.priority, x.id))
+    facts: list = []
+    for r in rules:
+        collect_facts(r.when, facts)
+    echo = tuple(f for f in facts if f in ECHO_FACTS)
+    d = raw["default"]
+    return Ruleset(raw.get("version", ""), d["decision"], d["reason"], tuple(rules), echo)
+
+
+def default_only(raw: dict) -> Ruleset:
+    d = raw.get("default") or {}
+    return Ruleset(raw.get("version", ""), d.get("decision", "APPROVE"), d.get("reason", "NONE"), (), ())
+
+
+async def compile_ruleset(raw: dict, deadline: float) -> Ruleset:
+    d = raw.get("default")
+    if not isinstance(d, dict) or d.get("decision") not in DECISIONS or d.get("reason") not in REASONS:
+        raise CompilationError("bad default")
+    texts = []
+    for r in raw["rules"]:
+        if r.get("enabled") is True and r["text"] not in _CACHE and r["text"] not in texts:
+            texts.append(r["text"])
+    if texts:
+        await _translate(texts, deadline)
+    rs = build_ruleset(raw, _CACHE)
+    for r in rs.rules:
+        log.info("compiled %s: %s", r.id, json.dumps({"when": r.when, "decision": r.decision,
+                 "reason": r.reason, "freeze": r.freeze, "stop": r.stop}, ensure_ascii=False))
+    return rs

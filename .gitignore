@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+!.env.example
+# Official contest PDFs stay local (not redistributed)
+Night_Watch_Problem_Statement.pdf
+Night_Watch_Rule_Language.pdf

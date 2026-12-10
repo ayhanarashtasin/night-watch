@@ -24,15 +24,18 @@ log = logging.getLogger("nightwatch.compiler")
 
 
 def _load_dotenv() -> None:
-    env = Path(__file__).resolve().parent.parent / ".env"
-    if not env.is_file():
-        return
-    for line in env.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    """Load KEY=VALUE lines from .env.local / .env (git-ignored) without overriding real env vars."""
+    root = Path(__file__).resolve().parent.parent
+    for name in (".env.local", ".env"):
+        env = root / name
+        if not env.is_file():
             continue
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        for line in env.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 _load_dotenv()
@@ -40,7 +43,8 @@ _load_dotenv()
 GROQ_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/") + "/chat/completions"
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-20b").split(",") if m.strip()]
-REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")
+REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "medium")
+CHUNK = int(os.getenv("GROQ_RULES_PER_CALL", "4"))     # rules per call; chunks run in parallel
 MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "4000"))   # cap; actual = 1200 + 350 per rule
 
 
@@ -86,10 +90,14 @@ CONVENTIONS THE DESK ALWAYS FOLLOWS
 - Booleans are true/false and null is null. When the text names a type ("the number 1", "the string \\"7000\\""), use exactly that JSON type even if it differs from the fact's type. Never coerce types.
 - Boundaries: "X or more" / "at least X" -> gte; "X or less" / "no more than X" -> lte; "more than X" -> gt; "less than X" -> lt.
 - "is not equal to" / "is something other than" -> neq. "it is not the case that ..." -> {"not": ...} over exactly the group it covers. "is missing or null" -> is_missing.
+- Keep "not" literally. NEVER rewrite {"not": {... "op": "eq"}} as neq, or {"not": {... "op": "in"}} as not_in: they give different results when the fact is missing.
+- "counting this one", "including this one", "this transfer too", "the current event also counts" -> use the keyword whose meaning says the current event ALSO counts (for example f.senders_to_cp_60m, f.cp_senders_30m, f.senders_15m, f.agents_90m, f.card_max_120m, f.out_sum_30m_inc). Without such words, use the keyword that does not count the current event.
+- "from N different (sending) accounts", "different agents", "different customers", "different devices" -> the "number of different ... values" keywords.
 - "is one of" -> in; "is none of" -> not_in (always an array, even with one element); "contains any of these, ignoring case" -> contains_any. An empty list or group is said explicitly ("one of an empty list of values", "all of an empty list of conditions"): keep it empty.
 - Grouping: "both ... and ...", "all of these", "three things: ..." -> all; "either ... or ...", "any one of these" -> any. Nest exactly as spoken.
 - Every part of the condition is said and nothing else. Do not add conditions. "a transfer to a payee they have never paid before" is only {"fact":"counterparty.is_new","op":"eq","value":true}.
-- If the text mentions something the table does not define (for example a risk score, or a count over a window the table does not list), use the fact "unknown.<short_snake_case_name>". Never substitute the nearest keyword or window.
+- Almost every phrase IS a keyword of the table, only reworded: the desk names each fact by its meaning with enough detail that exactly one keyword fits. Search the whole table (event fields, built-in facts AND features) and map the paraphrase to the keyword with that meaning. Examples of rewording: "whether the payee is new" = counterparty.is_new; "added the payee as a beneficiary N minutes ago or less" = counterparty.mins_since_beneficiary_add lte N; "the device was used by N or more different customers" = a "number of different event.customer.id values ... same device" keyword; "the account's balance before this payment" = account.balance; "the hour of the day in Dhaka" = txn.hour.
+- Only if NO keyword has that meaning (for example a risk score, or a number of minutes that is not one of the windows listed for that kind of count), use the fact "unknown.<short_snake_case_name>". Never substitute a different window or a merely similar keyword.
 
 KEYWORD TABLE
 """ + keyword_table_text() + """
@@ -99,6 +107,10 @@ Text: "If the customer's SIM was swapped 60 minutes ago or less, and it's a tran
 Rule: {"id":"r1","when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true,"stop":true}
 Text: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
 Rule: {"id":"r2","when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false,"stop":false}
+Text: "Hold it as mule activity and keep checking the rest if the payee account received transfers from 4 or more different accounts in the 30 minutes before this one, counting this transfer."
+Rule: {"id":"r3","when":{"fact":"f.cp_senders_30m","op":"gte","value":4},"decision":"HOLD","reason":"MULE_ACTIVITY","freeze":false,"stop":false}
+Text: "Approve it with no fraud reason and don't check any further rules when it is not the case that the merchant's category is one of these: "GROCERY", "PHARMACY"."
+Rule: {"id":"r4","when":{"not":{"fact":"event.merchant.category","op":"in","value":["GROCERY","PHARMACY"]}},"decision":"APPROVE","reason":"NONE","freeze":false,"stop":true}
 
 INPUT: {"rules": [{"id": ..., "text": ...}, ...]}
 OUTPUT: {"rules": [one compiled rule per input rule, with the same id]}"""
@@ -186,7 +198,8 @@ def _parse_content(content: str) -> dict:
 
 
 # ---------------------------------------------------------------- Groq call
-async def _call(model: str, items: list, timeout: float, hint: str = "") -> dict:
+async def _call(model: str, items: list, timeout: float, hint: str = "",
+                effort: str = REASONING_EFFORT) -> dict:
     key = os.getenv("GROQ_API_KEY", "")
     if not key:
         raise CompilationError("GROQ_API_KEY is not set")
@@ -202,8 +215,8 @@ async def _call(model: str, items: list, timeout: float, hint: str = "") -> dict
         "response_format": {"type": "json_object"},
         "max_completion_tokens": min(MAX_TOKENS, 1200 + 350 * len(items)),
     }
-    if "gpt-oss" in model and REASONING_EFFORT:
-        body["reasoning_effort"] = REASONING_EFFORT
+    if "gpt-oss" in model and effort:
+        body["reasoning_effort"] = effort
     for p in _DROPPED:
         body.pop(p, None)
     resp = await _get_client().post(GROQ_URL, json=body, timeout=timeout,
@@ -252,8 +265,9 @@ async def _llm_translate(texts: list, deadline: float) -> dict:
         model = ready[0]
         attempt += 1
         items = [{"id": k, "text": v} for k, v in todo.items()]
+        effort = REASONING_EFFORT if remaining > 4.5 else "low"   # keep retries inside the budget
         try:
-            out = await _call(model, items, timeout=remaining - 0.2, hint=hint)
+            out = await _call(model, items, timeout=remaining - 0.2, hint=hint, effort=effort)
         except _RateLimited as e:
             try:
                 wait = min(60.0, max(1.0, float(str(e) or 5)))
@@ -293,6 +307,7 @@ async def _llm_translate(texts: list, deadline: float) -> dict:
                 problems.append(f"{rid}: facts {unknown} are not keywords of the table; use a table "
                                 "keyword that fits exactly, or unknown.<name> if nothing fits")
                 continue
+            rule["model"] = model
             done[rid] = rule
             todo.pop(rid)
         if todo:
@@ -318,10 +333,17 @@ async def _translate(texts: list, deadline: float) -> None:
         futs[t] = _INFLIGHT[t] = fut
     try:
         if mine:
-            results = await _llm_translate(mine, deadline)
-            for t in mine:
-                _CACHE[t] = results[t]
-                futs[t].set_result(results[t])
+            chunks = [mine[i:i + CHUNK] for i in range(0, len(mine), CHUNK)]
+            outs = await asyncio.gather(*[_llm_translate(c, deadline) for c in chunks],
+                                        return_exceptions=True)
+            for o in outs:
+                if isinstance(o, dict):
+                    for t, rule in o.items():   # cache partial successes for later rulesets
+                        _CACHE[t] = rule
+                        futs[t].set_result(rule)
+            errs = [o for o in outs if isinstance(o, BaseException)]
+            if errs:
+                raise errs[0] if isinstance(errs[0], Exception) else CompilationError("cancelled")
     except BaseException as e:
         for f in futs.values():
             if not f.done():
@@ -373,7 +395,9 @@ async def compile_ruleset(raw: dict, deadline: float) -> Ruleset:
     if texts:
         await _translate(texts, deadline)
     rs = build_ruleset(raw, _CACHE)
-    for r in rs.rules:
-        log.info("compiled %s: %s", r.id, json.dumps({"when": r.when, "decision": r.decision,
-                 "reason": r.reason, "freeze": r.freeze, "stop": r.stop}, ensure_ascii=False))
+    for r in raw["rules"]:
+        c = _CACHE.get(r["text"]) if r.get("enabled") is True else None
+        if c:
+            log.info("compiled %s via %s: %s", r["id"], c.get("model", "cache"), json.dumps(
+                {k: c[k] for k in ("when", "decision", "reason", "freeze", "stop")}, ensure_ascii=False))
     return rs

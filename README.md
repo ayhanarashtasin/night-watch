@@ -47,8 +47,9 @@ Do not use serverless hosting or a plan that sleeps when idle.
 | `GROQ_API_KEY` | — | required for rule translation |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` | primary translator |
 | `GROQ_FALLBACK_MODELS` | `openai/gpt-oss-20b` | used if the primary is rate-limited or down |
-| `GROQ_REASONING_EFFORT` | `low` | reasoning effort for gpt-oss models |
-| `COMPILE_BUDGET_S` | `6.5` | translation time budget inside the 8 s limit |
+| `GROQ_REASONING_EFFORT` | `medium` | reasoning effort for gpt-oss models (retries drop to `low` when time is short) |
+| `GROQ_RULES_PER_CALL` | `4` | rules per Groq call; larger rulesets are split into parallel calls |
+| `COMPILE_BUDGET_S` | `7.0` | translation time budget inside the 8 s limit |
 
 ## Known provisional choices
 The official documents do not define how several matching non-stop rules combine. We use:

@@ -24,7 +24,7 @@ from .validator import (ApiError, fingerprint, parse_json, project, ts_epoch,
 log = logging.getLogger("nightwatch.engine")
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-COMPILE_BUDGET_S = float(os.getenv("COMPILE_BUDGET_S", "6.5"))
+COMPILE_BUDGET_S = float(os.getenv("COMPILE_BUDGET_S", "7.0"))
 
 
 @dataclass

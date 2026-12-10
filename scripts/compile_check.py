@@ -47,6 +47,29 @@ CASES = [
 ]
 
 
+# Holdout set: phrasings and keywords that are NOT used as hints in the compiler prompt.
+HOLDOUT = [
+    ("If the total amount of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from this account in the 30 minutes before this one, including this one, is more than 100000 Taka, hold it for the analysts as mule activity and keep checking the rest.",
+     L("f.out_sum_30m_inc", "gt", 100000), "HOLD", "MULE_ACTIVITY", False, False),
+    ("Decline it as card testing and don't check any further rules when either this card made 2 or more card payments of no more than 100 Taka each in the 10 minutes before this one, or the largest card payment on this card in the 30 minutes before this one was less than 200 Taka.",
+     {"any": [L("f.small_card_10m", "gte", 2), L("f.card_max_30m", "lt", 200)]}, "DECLINE", "CARD_TESTING", False, True),
+    ("If the customer's most recent password reset was done by \"CALL_CENTER\" and their device was changed 30 minutes ago or less, decline it as an account takeover, freeze the account, and keep checking the rest.",
+     {"all": [L("f.last_reset_method", "eq", "CALL_CENTER"), L("f.mins_since_device_change", "lte", 30)]}, "DECLINE", "ACCOUNT_TAKEOVER", True, False),
+    ("Hold it for the analysts as a social engineering scam and keep checking the rest if all of these are true: the customer is aged 60 or more, the payment is made away from the customer's home city, and the transfer rail is one of these: \"RTGS\", \"NPSB\".",
+     {"all": [L("event.customer.age_band", "eq", "60+"), L("txn.geo_is_home", "eq", False), L("event.rail", "in", ["RTGS", "NPSB"])]}, "HOLD", "SOCIAL_ENGINEERING_SCAM", False, False),
+    ("If the customer's latest successful login was more than 120 minutes ago, and what the customer could still spend from the account just before this payment is at least 50000 Taka, decline it as a dormant reactivation and don't check any further rules.",
+     {"all": [L("f.mins_since_login", "gt", 120), L("account.balance", "gte", 50000)]}, "DECLINE", "DORMANT_REACTIVATION", False, True),
+    ("Approve it with no fraud reason and keep checking the rest when both the MFS agent is one of these: \"AG-7\", \"AG-9\", and the number of different agents that paid out cash-outs from this account in the 90 minutes before this one, counting this one, is less than 3.",
+     {"all": [L("event.agent_id", "in", ["AG-7", "AG-9"]), L("f.agents_90m", "lt", 3)]}, "APPROVE", "NONE", False, False),
+    ("If the Dhaka clock hour when this payment happened is less than 5 and the amount is more than 300 percent of the customer's average monthly outgoing amount, hold it for the analysts as an account takeover and keep checking the rest.",
+     {"all": [L("txn.hour", "lt", 5), L("txn.amount_pct_of_monthly_avg", "gt", 300)]}, "HOLD", "ACCOUNT_TAKEOVER", False, False),
+    ("Decline it as mule activity and don't check any further rules when any one of these is true: the bank's analysts have confirmed the payee as a fraudster, the sum of this account's transfers to payees it had never paid before in the 90 minutes before this one is at least 40000 Taka, or it is not the case that the payee's name contains any of these, ignoring case: \"traders\", \"store\".",
+     {"any": [L("counterparty.confirmed_fraud", "eq", True), L("f.out_new_sum_90m", "gte", 40000), {"not": L("event.counterparty.name", "contains_any", ["traders", "store"])}]}, "DECLINE", "MULE_ACTIVITY", False, True),
+]
+if __import__("os").getenv("CHECK_SET") == "holdout":
+    CASES = HOLDOUT
+
+
 def canon(c):
     if "all" in c or "any" in c:
         k = "all" if "all" in c else "any"
@@ -57,18 +80,30 @@ def canon(c):
     return {"fact": f, "op": c["op"], "value": c["value"]}
 
 
-async def main():
-    raw = {"version": "check", "default": {"decision": "APPROVE", "reason": "NONE"},
-           "rules": [{"id": f"T{i:02d}", "priority": i, "enabled": True, "text": t}
-                     for i, (t, *_rest) in enumerate(CASES)]}
+async def main(chunk: int = 4):
     loop = asyncio.get_running_loop()
-    t0 = time.perf_counter()
-    rs = await compiler.compile_ruleset(raw, loop.time() + 30)
-    dt = time.perf_counter() - t0
-    by_id = {r.id: r for r in rs.rules}
+    by_id = {}
+    total = time.perf_counter()
+    for start in range(0, len(CASES), chunk):
+        raw = {"version": "check", "default": {"decision": "APPROVE", "reason": "NONE"},
+               "rules": [{"id": f"T{i:02d}", "priority": i, "enabled": True, "text": CASES[i][0]}
+                         for i in range(start, min(start + chunk, len(CASES)))]}
+        if start:
+            await asyncio.sleep(float(__import__("os").getenv("CHECK_PAUSE_S", "0")))
+        t0 = time.perf_counter()
+        try:
+            rs = await compiler.compile_ruleset(raw, loop.time() + 30)
+            by_id.update({r.id: r for r in rs.rules})
+            print(f"batch T{start:02d}..: {len(raw['rules'])} rules in {time.perf_counter() - t0:.2f}s")
+        except compiler.CompilationError as e:
+            print(f"batch T{start:02d}..: FAILED after {time.perf_counter() - t0:.2f}s: {e}")
+    dt = time.perf_counter() - total
     ok = 0
     for i, (text, when, dec, reason, freeze, stop) in enumerate(CASES):
-        r = by_id[f"T{i:02d}"]
+        r = by_id.get(f"T{i:02d}")
+        if r is None:
+            print(f"MISS T{i:02d} (batch failed) " + text[:60])
+            continue
         got = (canon(r.when), r.decision, r.reason, r.freeze, r.stop)
         exp = (canon(when), dec, reason, freeze, stop)
         good = json.dumps(got, sort_keys=True, ensure_ascii=False) == json.dumps(exp, sort_keys=True, ensure_ascii=False)
@@ -77,7 +112,7 @@ async def main():
         if not good:
             print("     got:", json.dumps(got, ensure_ascii=False))
             print("     exp:", json.dumps(exp, ensure_ascii=False))
-    print(f"\n{ok}/{len(CASES)} rules exact; one batch of {len(CASES)} rules took {dt:.2f}s")
+    print(f"\n{ok}/{len(CASES)} rules exact; total {dt:.2f}s")
     await compiler.aclose()
 
 

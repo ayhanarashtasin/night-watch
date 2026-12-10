@@ -41,7 +41,7 @@ GROQ_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-20b").split(",") if m.strip()]
 REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")
-MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "8192"))
+MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "4000"))   # cap; actual = 1200 + 350 per rule
 
 
 class CompilationError(Exception):
@@ -54,6 +54,13 @@ class _RateLimited(Exception):
 
 class _BadOutput(Exception):
     pass
+
+
+class _ModelUnavailable(Exception):
+    pass
+
+
+_COOLDOWN: dict = {}    # model -> event-loop time until which it is rate-limited / unavailable
 
 
 SYSTEM_PROMPT = """You translate a bank risk desk's spoken fraud rules (English) into an exact JSON rule language. Reply with JSON only.
@@ -193,7 +200,7 @@ async def _call(model: str, items: list, timeout: float, hint: str = "") -> dict
         "temperature": 0,
         "seed": 7,
         "response_format": {"type": "json_object"},
-        "max_completion_tokens": MAX_TOKENS,
+        "max_completion_tokens": min(MAX_TOKENS, 1200 + 350 * len(items)),
     }
     if "gpt-oss" in model and REASONING_EFFORT:
         body["reasoning_effort"] = REASONING_EFFORT
@@ -201,12 +208,16 @@ async def _call(model: str, items: list, timeout: float, hint: str = "") -> dict
         body.pop(p, None)
     resp = await _get_client().post(GROQ_URL, json=body, timeout=timeout,
                                     headers={"Authorization": f"Bearer {key}"})
-    if resp.status_code == 429:
-        raise _RateLimited(resp.headers.get("retry-after", ""))
+    if resp.status_code in (429, 413):   # 413: request too large for this tier's per-minute budget
+        raise _RateLimited(resp.headers.get("retry-after", "") or "5")
     if resp.status_code >= 500:
-        raise _RateLimited(f"server {resp.status_code}")
+        raise _RateLimited("3")
     if resp.status_code != 200:
         text = resp.text[:500]
+        if resp.status_code in (401, 403):
+            raise CompilationError(f"Groq auth failed ({resp.status_code}); check GROQ_API_KEY")
+        if resp.status_code == 404 or "model_not_found" in text or "decommissioned" in text:
+            raise _ModelUnavailable(text[:200])
         if resp.status_code == 400 and "json_validate_failed" not in text:
             # Self-heal if the API rejects an optional parameter for this model.
             for p in ("reasoning_effort", "seed", "response_format", "max_completion_tokens"):
@@ -224,21 +235,43 @@ async def _llm_translate(texts: list, deadline: float) -> dict:
     done: dict = {}
     lenient: dict = {}       # id -> rule whose only issue is an unrecognized fact name
     models = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
-    model_i, attempt, hint, last = 0, 0, "", "no attempt"
-    while todo and attempt < 4:
-        remaining = deadline - loop.time()
+    attempt, hint, last = 0, "", "no attempt"
+    while todo and attempt < 5:
+        now = loop.time()
+        remaining = deadline - now
         if remaining < 0.8:
             break
+        ready = [m for m in models if _COOLDOWN.get(m, 0.0) <= now]
+        if not ready:   # every model is cooling down: wait if the budget allows
+            wake = min(_COOLDOWN.get(m, 0.0) for m in models)
+            if wake - now > remaining - 1.5:
+                last = f"all models rate-limited ({last})"
+                break
+            await asyncio.sleep(wake - now)
+            continue
+        model = ready[0]
         attempt += 1
-        model = models[model_i]
         items = [{"id": k, "text": v} for k, v in todo.items()]
         try:
             out = await _call(model, items, timeout=remaining - 0.2, hint=hint)
-        except (_RateLimited, httpx.TimeoutException, httpx.TransportError) as e:
+        except _RateLimited as e:
+            try:
+                wait = min(60.0, max(1.0, float(str(e) or 5)))
+            except ValueError:
+                wait = 5.0
+            _COOLDOWN[model] = loop.time() + wait
+            last = f"{model}: rate limited ({wait:.0f}s)"
+            log.warning("compile attempt %d: %s", attempt, last)
+            continue
+        except _ModelUnavailable as e:
+            _COOLDOWN[model] = loop.time() + 3600
+            last = f"{model}: unavailable {e}"
+            log.warning("compile attempt %d: %s", attempt, last)
+            continue
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            _COOLDOWN[model] = loop.time() + 2
             last = f"{model}: {type(e).__name__} {e}"
             log.warning("compile attempt %d failed: %s", attempt, last)
-            if model_i + 1 < len(models):
-                model_i += 1
             continue
         except (_BadOutput, ValueError, KeyError) as e:
             last = f"{model}: {e}"

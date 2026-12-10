@@ -201,23 +201,31 @@ def _types_words(types: frozenset) -> str:
     return " or ".join(_TYPE_WORDS[t] for t in order if t in types)
 
 
-def describe_feature(f: Feature) -> str:
+def describe_feature(f: Feature, window_word: Optional[str] = None) -> str:
     tw, kw, fw = _types_words(f.types), _KEY_WORDS[f.key], _FILT_WORDS.get(f.filt, "")
-    win = f" in the {f.window} minutes before this event" if f.window else ""
-    cur = "; the current event also counts" if f.inc else "; current event not counted"
+    w = window_word or (str(f.window) if f.window else "")
+    win = f", in the {w} minutes before this event" if w else ""
+    cur = "; current event ALSO counts" if f.inc else ""
     if f.agg == "count":
-        s, empty = f"number of earlier {tw}{fw} of the {kw}{win}", "0"
+        s, empty = f"count of earlier {tw}{fw}, {kw}{win}", "0"
     elif f.agg == "sum":
-        s, empty = f"sum of amount over earlier {tw}{fw} of the {kw}{win}", "0"
+        s, empty = f"sum of amount over earlier {tw}{fw}, {kw}{win}", "0"
     elif f.agg == "max":
-        s, empty = f"largest amount among earlier {tw} of the {kw}{win}", "missing"
+        s, empty = f"largest amount among earlier {tw}, {kw}{win}", "missing"
     elif f.agg == "distinct":
-        s, empty = f"number of different event.{f.field} values among earlier {tw} of the {kw}{win}", "0"
+        s, empty = f"number of different event.{f.field} values among earlier {tw}, {kw}{win}", "0"
     elif f.agg == "latest":
-        s, empty, cur = f"event.{f.field} of the latest earlier event among {tw} of the {kw}", "missing", ""
+        s, empty = f"event.{f.field} of the latest earlier event among {tw}, {kw}", "missing"
     else:  # since
-        s, empty, cur = f"whole minutes since the latest earlier event among {tw}{fw} of the {kw}", "missing", ""
+        s, empty = f"whole minutes since the latest earlier event among {tw}{fw}, {kw}", "missing"
     return f"{s}{cur} ({empty} if none)"
+
+
+_FAMILIES = {  # keyword families written once with {N}, as in the official table
+    "f.failed_logins_{N}m": (20, 30, 45, 60),
+    "f.out_count_{N}m": (10, 15, 20, 25, 30),
+    "f.out_sum_{N}m": (15, 30, 60, 90),
+}
 
 
 def keyword_table_text() -> str:
@@ -225,7 +233,19 @@ def keyword_table_text() -> str:
     lines += [f"  {k}: {v}" for k, v in EVENT_FIELDS.items()]
     lines.append("Built-in facts (money-out events):")
     lines += [f"  {k}: {v}" for k, v in BUILTINS.items()]
-    lines.append("Features (computed from tonight's history; windows include both ends; "
-                 "no other windows exist):")
-    lines += [f"  {f.name}: {describe_feature(f)}" for f in FEATURES.values()]
+    lines.append("Features (from tonight's history; windows include both ends; the current event "
+                 "is NOT counted unless stated; no other windows exist):")
+    family_members = {}
+    for pattern, ns in _FAMILIES.items():
+        for n in ns:
+            family_members[pattern.replace("{N}", str(n))] = (pattern, ns)
+    done = set()
+    for f in FEATURES.values():
+        fam = family_members.get(f.name)
+        if fam is None:
+            lines.append(f"  {f.name}: {describe_feature(f)}")
+        elif fam[0] not in done:
+            done.add(fam[0])
+            ns = ", ".join(map(str, fam[1]))
+            lines.append(f"  {fam[0]}: {describe_feature(f, 'N')}; N is one of {ns} only")
     return "\n".join(lines)

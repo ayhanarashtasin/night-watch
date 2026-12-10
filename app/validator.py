@@ -10,11 +10,12 @@ import re
 from datetime import date, datetime
 from typing import Any, Optional
 
-from .keywords import (AGE_BANDS, ENTRY_MODES, ENVELOPE, EVENT_TYPES, MONEY_IN, MONEY_OUT,
-                       NESTED_FIELDS, RAILS, SEGMENTS, TYPE_FIELDS, VERDICTS)
+from .keywords import (AGE_BANDS, DECISIONS, ENTRY_MODES, ENVELOPE, EVENT_TYPES, MONEY_IN, MONEY_OUT,
+                       NESTED_FIELDS, RAILS, REASONS, SEGMENTS, TYPE_FIELDS, VERDICTS)
 
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# ASCII digits only, used with fullmatch (so a trailing "\n" or non-ASCII digits never pass)
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+06:00")
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class ApiError(Exception):
@@ -44,17 +45,18 @@ def is_int(v: Any) -> bool:
 
 
 def valid_ts(v: Any) -> bool:
-    if not isinstance(v, str) or not TS_RE.match(v):
+    if not isinstance(v, str) or not TS_RE.fullmatch(v):
         return False
     try:
         datetime.strptime(v[:19], "%Y-%m-%dT%H:%M:%S")
+        datetime.fromisoformat(v)   # the exact parser used later by ts_epoch
         return True
     except ValueError:
         return False
 
 
 def valid_date(v: Any) -> bool:
-    if not isinstance(v, str) or not DATE_RE.match(v):
+    if not isinstance(v, str) or not DATE_RE.fullmatch(v):
         return False
     try:
         date.fromisoformat(v)
@@ -136,8 +138,8 @@ def _ruleset(rs: Any) -> None:
         _bad()
     _str(rs, "version")
     d = _obj(rs, "default")
-    _str(d, "decision")
-    _str(d, "reason")
+    _enum(d, "decision", DECISIONS)
+    _enum(d, "reason", REASONS)
     rules = _req(rs, "rules")
     if not isinstance(rules, list):
         _bad()

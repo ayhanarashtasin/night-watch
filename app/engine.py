@@ -24,7 +24,7 @@ from .validator import (ApiError, fingerprint, parse_json, project, ts_epoch,
 log = logging.getLogger("nightwatch.engine")
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-COMPILE_BUDGET_S = float(os.getenv("COMPILE_BUDGET_S", "7.0"))
+COMPILE_BUDGET_S = float(os.getenv("COMPILE_BUDGET_S", "6.5"))
 # After a 422 the grader still grades later events against the CORRECT rules (RL 1.8), so a
 # failed translation (e.g. rate limit) is retried in the background; a success is installed
 # for later events unless a newer RULES_UPDATE has been processed meanwhile.
@@ -117,10 +117,12 @@ class Session:
                 continue
             if not self.pending:
                 return
-            # next_seq is missing while later events wait: wait at most gap_timeout.
+            # next_seq is missing while later events wait: wait at most gap_timeout, counted
+            # from when the earliest waiting event arrived (not from when we noticed the gap),
+            # so a slow compile or several missing slots in one wave never stack up past 8 s.
             now = loop.time()
             if self.gap_since is None:
-                self.gap_since = now
+                self.gap_since = min(now, min(p.arrival for p in self.pending.values()))
             remaining = self.gap_since + self.gap_timeout - now
             if remaining <= 0:
                 lowest = min(self.pending)
@@ -167,7 +169,7 @@ class Session:
             return 200, ACK
         except Exception as e:  # keep previous ruleset (or default-only after a start)
             log.warning("%s: COMPILATION_FAILED: %s", self.sid, e)
-            if RECOVER_DELAYS:
+            if RECOVER_DELAYS and getattr(e, "transient", True):
                 task = asyncio.get_running_loop().create_task(self._recover(raw, gen))
                 self.bg_tasks.add(task)
                 task.add_done_callback(self.bg_tasks.discard)
@@ -177,14 +179,17 @@ class Session:
         loop = asyncio.get_running_loop()
         for delay in RECOVER_DELAYS:
             await asyncio.sleep(delay)
-            if self.rules_gen != gen:
-                return  # a newer ruleset arrived; never install an older one
+            if self.rules_gen != gen or self.ended:
+                return  # a newer ruleset arrived, or the night is over: don't spend quota
             try:
-                rs = await compiler.compile_ruleset(raw, loop.time() + RECOVER_BUDGET_S)
+                rs = await compiler.compile_ruleset(raw, loop.time() + RECOVER_BUDGET_S,
+                                                    background=True)
             except Exception as e:
                 log.warning("%s: background recompile failed: %s", self.sid, e)
+                if not getattr(e, "transient", True):
+                    return
                 continue
-            if self.rules_gen == gen:
+            if self.rules_gen == gen and not self.ended:
                 self.ruleset = rs  # applies to every event processed from now on
                 log.info("%s: ruleset %s recovered in background", self.sid, raw.get("version"))
             return

@@ -290,3 +290,48 @@ def test_failed_compile_gives_422_and_default(client):
         assert b["decision"] == "APPROVE"                          # previous (default-only) ruleset kept
         assert (await post(client, upd))[0] == 422                 # duplicate of a 422 replays 422
     run(go())
+
+
+# ------------------------------------------------------------------ audit regressions
+def test_audit_trailing_newline_timestamp_is_400_not_500(client):
+    async def go():
+        sid = "S-NL"
+        await post(client, start(sid))
+        bad = transfer(sid, 2, ts(23, 0), 5)
+        bad["ts"] = ts(23, 0) + "\n"
+        assert await post(client, bad) == (400, {"error": "INVALID_FIELD"})
+        bad = transfer(sid, 2, ts(23, 0), 5)
+        bad["received_at"] = ts(23, 0) + "\n"
+        assert await post(client, bad) == (400, {"error": "INVALID_FIELD"})
+        assert (await post(client, transfer(sid, 2, ts(23, 0), 5)))[0] == 200
+    run(go())
+
+
+def test_audit_bad_default_is_400_and_creates_no_session(client):
+    async def go():
+        ev = start("S-BD")
+        ev["config"]["rules"]["default"]["decision"] = "BLOCK"
+        assert await post(client, ev) == (400, {"error": "INVALID_FIELD"})
+        assert await post(client, transfer("S-BD", 2, ts(23, 0), 5)) == (400, {"error": "UNKNOWN_SESSION"})
+    run(go())
+
+
+def test_audit_two_gaps_in_one_wave_do_not_stack(client):
+    async def go():
+        sid = "S-2G"
+        await post(client, start(sid))
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        (s3, b3), (s5, b5) = await asyncio.gather(post(client, transfer(sid, 3, ts(23, 1), 10)),
+                                                  post(client, transfer(sid, 5, ts(23, 3), 10)))
+        waited = loop.time() - t0
+        assert s3 == 200 and s5 == 200 and waited < 2.5, waited   # not 2 x 1.5 s
+    run(go())
+
+
+def test_audit_typed_mismatch_on_numeric_operator_is_kept_and_false():
+    from app.compiler import _norm_cond
+    from app.rules import leaf
+    c = _norm_cond({"fact": "event.amount", "op": "gt", "value": "7000"}, 0, [])
+    assert c["value"] == "7000"                  # not coerced to 7000
+    assert leaf(15000, c["op"], c["value"]) is False

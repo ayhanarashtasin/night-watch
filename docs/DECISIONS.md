@@ -76,3 +76,28 @@ Source: message from the organizing team, relayed by the team lead.
 | D-01 | "The rule engine chooses the strictest decision among the matched rules: DECLINE > HOLD > APPROVE." | `app/rules.py::combine` (unchanged; already matched) |
 | D-02 | "reason_codes contains reasons only from matched rules whose decision is the winning rule-engine decision, not from every matched rule." | `combine` now returns `[r.reason for r in matched if r.decision == winning]` in evaluation order. The clarification does not mention de-duplication or dropping `NONE`, so neither is done (literal reading). Test: `test_multi_match_strictest_decision_and_winning_reasons`. |
 | D-03 | "A duplicate has the same session_id, seq, and payload, except that received_at may differ." | `fingerprint` excludes `received_at` (already implemented; tested in `test_validation_errors`). |
+
+## 6. Senior audit (10 Dec 2026, ~20:40) — fixes applied
+
+| Audit item | Status |
+|---|---|
+| #2 typed mismatch on gt/gte/lt/lte rejected and coerced by retry | FIXED: any value kept; evaluator returns false for non-numbers |
+| #3 trailing newline / non-ASCII digits in timestamps → 500 | FIXED: ASCII `[0-9]` + fullmatch + same parser as ts_epoch → 400 INVALID_FIELD |
+| #5 httpx per-phase timeout | FIXED: each Groq call wrapped in asyncio.wait_for; budget 6.5 s |
+| #6 look-alike keywords | MITIGATED: explicit disambiguation lines in the prompt |
+| #7 gap waits stacking (slow compile / several gaps in one wave) | FIXED: gap timer anchored to the earliest waiting event's arrival |
+| #8 background recovery after SESSION_END / on permanent errors | FIXED: stops when the night ended; no retry on auth / bad default |
+| #9 recovery holding shared in-flight futures | FIXED: background compiles never register in _INFLIGHT |
+| #10 identical retries on bad output | FIXED: model cooled down 1 s (rotates) and seed varies per attempt |
+| #11 global parameter dropping, `<think>` parsing | FIXED: per-model, only on explicit "unsupported"; `<think>` blocks stripped |
+| #12 truncation | FIXED: finish_reason=length treated as bad output (retry/rotate) |
+| #13 freeze outside nested then, missing value, multi-key nodes, IndexError | FIXED |
+| #14 unknown-fact retries | FIXED: at most one re-ask, only with > 3.5 s left |
+| #15 invalid default enum | FIXED: 400 INVALID_FIELD, no session created |
+| #19 partial chunk successes discarded | FIXED: cached before raising |
+| #20 Dockerfile signal forwarding | FIXED: `exec uvicorn` |
+| #21 quoted text as instructions | MITIGATED: explicit prompt line |
+| #1 Groq free-tier TPM | NOT FIXABLE IN CODE IN TIME: requires Groq Developer tier; mitigations: cache, 3 models, cooldowns, background recovery |
+| #4 late mutation after an 8 s timeout | NOT CHANGED: causes (#5, #7) removed instead; skipping processing would create new divergence |
+| #16, #17, #18 | NOT CHANGED: inputs the grader guarantees valid / trade-offs documented |
+| #22 multi-match | RESOLVED by organizer clarification (section 5) |

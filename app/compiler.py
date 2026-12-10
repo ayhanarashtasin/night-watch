@@ -42,7 +42,7 @@ _load_dotenv()
 
 GROQ_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/") + "/chat/completions"
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-20b").split(",") if m.strip()]
+FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "qwen/qwen3.8-27b,openai/gpt-oss-20b").split(",") if m.strip()]
 REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "medium")
 CHUNK = int(os.getenv("GROQ_RULES_PER_CALL", "4"))     # rules per call; chunks run in parallel
 MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "4000"))   # cap; actual = 1200 + 350 per rule
@@ -217,6 +217,8 @@ async def _call(model: str, items: list, timeout: float, hint: str = "",
     }
     if "gpt-oss" in model and effort:
         body["reasoning_effort"] = effort
+    if "qwen" in model:
+        body["reasoning_format"] = "hidden"   # keep <think> text out of the JSON answer
     for p in _DROPPED:
         body.pop(p, None)
     resp = await _get_client().post(GROQ_URL, json=body, timeout=timeout,
@@ -233,7 +235,8 @@ async def _call(model: str, items: list, timeout: float, hint: str = "",
             raise _ModelUnavailable(text[:200])
         if resp.status_code == 400 and "json_validate_failed" not in text:
             # Self-heal if the API rejects an optional parameter for this model.
-            for p in ("reasoning_effort", "seed", "response_format", "max_completion_tokens"):
+            for p in ("reasoning_effort", "reasoning_format", "seed", "response_format",
+                      "max_completion_tokens"):
                 if p in text and p not in _DROPPED:
                     _DROPPED.add(p)
                     log.warning("Groq rejected parameter %s; dropping it from now on", p)

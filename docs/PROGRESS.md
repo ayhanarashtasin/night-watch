@@ -1,50 +1,32 @@
-> **SUPERSEDED (10 Dec 2026, 19:40):** the two-agent plan was replaced by a single Claude Code build. The implementation lives in `app/`; see README.md and AGENTS.md. Night 0 JSON is in the repo root and is replayed by `tests/test_night0.py`.
-
 # Verified implementation progress
 
-**Initial state:** context pack prepared; backend not implemented or tested. Documentation creation is not a successful grader run. The actual Night 0 and Participant Guidelines are not available in this pack. Record real evidence only. Central file owned by integrator; individual agents update STATUS_RULES.md / STATUS_BACKEND.md on their branches.
+Single-agent build (Claude Code). Evidence recorded with the commands actually run.
+Times are Bangladesh time, 10 Dec 2026.
 
-| Workstream | Owner | Initial status | Evidence |
-|---|---|---|---|
-| Supplied PDF reference and context documents | I | READY_FOR_REVIEW | Included two original PDFs, 20 core MD docs, 3 JSON specs |
-| Obtain missing official companion files / conduct | I | BLOCKED | Actual files not supplied/found; request from organizer |
-| Clarify multi-match aggregation | I | BLOCKED | D-01 / D-02 pending official evidence |
-| Shared contracts and repository initialization | I | TODO | No source code implemented |
-| Validation and HTTP endpoints | B | TODO | Not run |
-| Session/sequence/concurrency | B | TODO | Not run |
-| Banking ledger and analyst | B | TODO | Not run |
-| Rule compiler and evaluator | A | TODO | Not run |
-| All feature calculations | A | TODO | Not run |
-| Merge and integration | I | TODO | Not run |
-| Unit and generated edge tests | A/B/I | TODO | Not run |
-| Official Night 0 replay | I | BLOCKED | Actual practice JSON unavailable |
-| Production HTTPS deploy/smoke | I | TODO | Not deployed |
-| Explanation video and submission | I | TODO | Not submitted |
+| Workstream | Status | Evidence |
+|---|---|---|
+| Validation and HTTP endpoints | VERIFIED | `tests/test_core.py::test_validation_errors`; live `/health` 200, `[]` → 400 MALFORMED_JSON, unknown session → 400 |
+| Session / sequence / concurrency | VERIFIED | `test_gap_timeout_and_stale`, `test_insufficient_funds_and_concurrent_rush`; `scripts/live_smoke.py` on the live URL: 30-request rush ordered, max 376 ms; gap given up after 1.57 s; late copy 409 STALE_SEQ |
+| Idempotency | VERIFIED | `test_night0_duplicates_replay_exactly` (byte-identical replays); live duplicate identical |
+| Banking ledger, holds, capacity, freeze, verdicts, INTERNAL | VERIFIED | `test_ledger_hold_capacity_freeze_verdicts` |
+| Features (36 event fields, 8 built-ins, 49 features) | VERIFIED (sampled) | `tests/test_features.py`: hand-computed values for every feature family, current-inclusive features, missing keys, window boundaries |
+| Rule evaluator (operators, all/any/not, priority, stop, facts echo) | VERIFIED | `test_operator_truth_table`, Night 0 facts |
+| Rule compiler (Groq `openai/gpt-oss-120b`) | VERIFIED | `scripts/compile_check.py`: 14/14 exact; holdout 8/8 exact; 1.9–4.2 s per call of ≤4 rules; fallbacks: `qwen/qwen3.8-27b` holdout 8/8, `openai/gpt-oss-20b` holdout 7/8 (exercised live during rate limiting; translated Night 0 R-2 correctly); `llama-3.3-70b-versatile` no longer exists on Groq |
+| Official Night 0 replay | VERIFIED | pytest replay (stubbed translator) all fields; live replay with real translation 7/7 deliveries exactly correct |
+| Production deploy | VERIFIED | Render free instance, Docker, Singapore: https://night-watch-hi7z.onrender.com; keep-alive ping every 300 s confirmed in logs |
 
-## Update template
+## Known risks
+- **Groq free-tier rate limits**: one translation uses roughly 5–7K tokens; free tiers allow only a few
+  per minute per model. Mitigations: exact-text cache, per-model cooldowns, fallback model, waiting
+  inside the 7 s budget. Upgrading the Groq key to the Developer tier removes most of this risk.
+- **Multi-match policy** (D-01/D-02) is provisional; the official documents do not define it.
+- **Render free instance**: kept awake by self-ping; a platform restart would lose in-memory state.
 
-```text
-Timestamp (Bangladesh time):
-Agent / branch / commit:
-Task IDs / requirements:
-Files changed:
-Status: TODO | IN_PROGRESS | BLOCKED | VERIFIED
-Commands actually run:
-Test outcome: passed / failed / skipped; actual numbers
-Latency evidence: environment, p50/p95/max, if measured
-Known issues / decision IDs:
-Next task / owner:
+## Commands
+```sh
+.venv/Scripts/python -m pytest -q
+.venv/Scripts/python scripts/replay_night0.py --base-url https://night-watch-hi7z.onrender.com
+.venv/Scripts/python scripts/live_smoke.py --base-url https://night-watch-hi7z.onrender.com
+CHECK_PAUSE_S=45 .venv/Scripts/python scripts/compile_check.py          # main set
+CHECK_SET=holdout CHECK_PAUSE_S=45 .venv/Scripts/python scripts/compile_check.py
 ```
-
-## Release evidence (fill only after actual checks)
-
-- [ ] Shared interfaces reviewed, both branches use same contract.
-- [ ] All focused and full tests run, results recorded.
-- [ ] Official Night 0 replay performed if actual file obtained; else explicitly skipped.
-- [ ] Provisional aggregation and other ambiguities reviewed; remaining risks acknowledged.
-- [ ] Production base URL, health status and real POST smoke verified.
-- [ ] Concurrency/timeout measurements recorded.
-- [ ] Participant Guidelines reviewed and submission checklist complete.
-- [ ] Git commit and host configuration frozen before deadline.
-
-No implementation completion percentage is asserted in this initial pack. A later progress number must be derived from verified TASKS.md items and labeled as project progress, not official marks.

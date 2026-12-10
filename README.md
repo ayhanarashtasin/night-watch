@@ -37,16 +37,28 @@ cp .env.example .env    # then put your real GROQ_API_KEY in .env (never commit 
 ```
 
 ## Deploy
-Single process, single instance, always-on (state is in memory). `Dockerfile` and
-`render.yaml` are included; set `GROQ_API_KEY` as a secret environment variable on the host.
-Do not use serverless hosting or a plan that sleeps when idle.
+Live: **https://night-watch-hi7z.onrender.com** (Render, Docker, Singapore, one instance).
+Single process, single instance (state is in memory). `Dockerfile` and `render.yaml` are
+included; `GROQ_API_KEY` is a secret environment variable on the host. The service pings its
+own `/health` every 5 minutes (`RENDER_EXTERNAL_URL`) so a free instance never idles to sleep.
+Never use serverless hosting or more than one instance/worker.
+
+## Verified results (10 Dec 2026)
+| Check | Result |
+|---|---|
+| `pytest` (Night 0 replay with stubbed translator, ledger, ordering, validation, 49-feature cases) | 16 passed |
+| Night 0 replay against the live URL with real Groq translation | 7/7 deliveries exactly correct |
+| Translation accuracy, `openai/gpt-oss-120b` | 14/14 check set, 8/8 holdout set the prompt never saw |
+| Translation latency (≤4 rules per call, medium reasoning) | 1.9–4.2 s, inside the 7 s budget |
+| Live rush, 30 concurrent requests | ordered, no overdraft, max 376 ms |
+| Live gap timeout / stale late copy / duplicate | given up after 1.57 s, 409 STALE_SEQ, identical replay |
 
 ## Configuration
 | Variable | Default | Purpose |
 |---|---|---|
 | `GROQ_API_KEY` | — | required for rule translation |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` | primary translator |
-| `GROQ_FALLBACK_MODELS` | `openai/gpt-oss-20b` | used if the primary is rate-limited or down |
+| `GROQ_FALLBACK_MODELS` | `qwen/qwen3.8-27b,openai/gpt-oss-20b` | tried in order when the primary is rate-limited or down (holdout accuracy 8/8 and 7/8) |
 | `GROQ_REASONING_EFFORT` | `medium` | reasoning effort for gpt-oss models (retries drop to `low` when time is short) |
 | `GROQ_RULES_PER_CALL` | `4` | rules per Groq call; larger rulesets are split into parallel calls |
 | `COMPILE_BUDGET_S` | `7.0` | translation time budget inside the 8 s limit |

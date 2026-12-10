@@ -11,4 +11,4 @@ services:
       - key: GROQ_MODEL
         value: openai/gpt-oss-120b
       - key: GROQ_FALLBACK_MODELS
-        value: openai/gpt-oss-20b
+        value: qwen/qwen3.8-27b,openai/gpt-oss-20b
